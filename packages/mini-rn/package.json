@@ -1,0 +1,7 @@
+{
+  "name": "mini-rn",
+  "version": "0.1.0",
+  "description": "简化版 React Native 的 JS 运行时（自研，非 RN 源码）",
+  "type": "module",
+  "main": "index.js"
+}
