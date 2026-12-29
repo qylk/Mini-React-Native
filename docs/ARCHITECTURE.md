@@ -1,41 +1,47 @@
-# MiniRN 原理详解
+# MiniRN 原理详解（Fabric / 新架构版）
 
-这份文档只讲"为什么这么写"。所有类名、方法名都对齐 React Native 官方源码（0.73.x，Paper 老架构），
+这份文档只讲"为什么这么写"。所有类名、方法名都对齐 React Native 官方源码（0.73.x 的 **Fabric / 新架构**），
 所以你可以一边看这里，一边在 RN 源码里搜同名类。
 
-- [0. 全局视角](#0-全局视角)
+- [0. 全局视角：Fabric 到底改了什么](#0-全局视角fabric-到底改了什么)
 - [1. 启动时序](#1-启动时序)
-- [2. JS 侧：React 是怎么被"接"到原生上的](#2-js-侧react-是怎么被接到原生上的)
-- [3. 桥协议](#3-桥协议)
-- [4. 原生侧：三个对象、三棵树](#4-原生侧三个对象三棵树)
-- [5. 布局：LayoutShadowNode 与文本测量](#5-布局layoutshadownode-与文本测量)
-- [6. mount：UpdateLayoutOperation 到真实 View](#6-mountupdatelayoutoperation-到真实-view)
-- [7. 反向通道：事件](#7-反向通道事件)
-- [8. 单位：dp 与 px](#8-单位dp-与-px)
-- [9. 踩过的坑](#9-踩过的坑)
-- [10. 新旧架构的模块对照](#10-新旧架构的模块对照)
-- [11. 想继续深入，看这些](#11-想继续深入看这些)
+- [2. JS 侧：ReactFabric 与 HostConfig](#2-js-侧reactfabric-与-hostconfig)
+- [3. C++ 侧：一个 commit 里发生的事](#3-c-侧一个-commit-里发生的事)
+- [4. 文本为什么必须跨一次 JNI](#4-文本为什么必须跨一次-jni)
+- [5. Java 侧：MountingManager 与触摸](#5-java-侧mountingmanager-与触摸)
+- [6. 与官方 Fabric 的对照](#6-与官方-fabric-的对照)
+- [7. 和 Paper 版的差别](#7-和-paper-版的差别)
+- [8. 踩过的坑](#8-踩过的坑)
+- [9. 想继续深入，看这些](#9-想继续深入看这些)
 
 ---
 
-## 0. 全局视角
+## 0. 全局视角：Fabric 到底改了什么
 
-RN 的核心不是"用 JS 写 App"，而是一个**跨语言 UI 框架的通用架构**：
+三句话：
+
+1. **影子树从 Java 搬进了 C++**（`ShadowNode` + `ShadowTree`）；
+2. **JS 到 C++ 不再过 JSON 桥**，而是 JSI 直接调函数（`nativeFabricUIManager.createNode(...)` 是同步调用）；
+3. **布局（Yoga）也在 C++ 里做**，算完只把"要改成什么样"（mutation）告诉 Java，Java 那一侧只剩"照着改 View"。
 
 ```
-声明式 UI (JS)  ──调和/差异──▶  平台无关的中间表示  ──布局──▶  平台视图树
-     React                    Shadow Tree + Yoga            android.View
+JS 线程                                          UI 线程
+────────                                         ────────
+React（reconciler + ReactFabric HostConfig）
+  │ nativeFabricUIManager.createNode / appendChild / cloneNodeWithProps
+  ▼
+C++：ShadowNode（不可变）+ ShadowTree + Yoga 布局 + Differentiator
+  │ MountingTransaction（JSON，一次 commit 一批）
+  ▼                                              MountingManager.applyTransaction
+                                              创建/插入/改属性/改 frame/删除真实 View
 ```
 
-四件事分开做，才可能流畅：
+对比 Paper 版（老的 `main` 分支）：那边 JS 侧把命令攒进 `MessageQueue`，整包 JSON 过桥，
+Java 侧再维护一棵 `ReactShadowNodeImpl` 影子树并调 Yoga 的 Java 门面。
 
-1. **算差异**（JS 线程）：React 只告诉我们"节点 3 的 style 变了"。
-2. **传输**（桥）：差异被序列化成一批命令，跨线程送过去。
-3. **算布局**（Yoga）：flex 样式被解成每个盒子的 x/y/w/h。**不在 JS 里做**，所以 JS 卡住不会拖住布局。
-4. **上屏**（UI 线程）：把 frame 写给真实平台视图。
+上面这张图是**本项目落地的形状**，与官方 Fabric 有两处出入，后面章节会逐一对上：C++ → Java 仍是 JSON（官方是结构化 JNI），事件在主线程直接调 JS（官方经 `EventQueue` + `EventBeat` 投到 JS 线程）。本节描述的是"Fabric 这套架构改了什么"，**不等于"本项目已经把 Fabric 做全了"**；哪些做到、哪些没做，见第 6、7 节。
 
-RN 把第 2~4 步分别封在 `CatalystInstance` / `UIImplementation` / `NativeViewHierarchyManager` 里，
-本项目是同样的分层，只是每一层都薄到能一口气读完。
+规模：JS ≈ 580 行、Kotlin ≈ 900 行、C++ ≈ 2300 行（不含 QuickJS 与 Yoga 第三方源码）。
 
 ---
 
@@ -43,371 +49,279 @@ RN 把第 2~4 步分别封在 `CatalystInstance` / `UIImplementation` / `NativeV
 
 ```
 MainActivity.onCreate
- ├─ ReactInstanceManager(context)                 ← 总装配（构造函数里就把整条链建好）
- │    ├─ ViewManagerRegistry([ReactViewManager, ReactTextViewManager])
- │    ├─ NativeViewHierarchyManager(registry)     改真实 View 的那一层
- │    ├─ UIViewOperationQueue(nvhm)               存视图操作
- │    ├─ UIImplementation(registry, queue)        改影子树 + 排操作
- │    ├─ ReactRootView(context)                   根视图，id = 1
- │    ├─ UIManagerModule(uiImplementation, rootView)   JS 命令的落点
- │    ├─ CatalystInstanceImpl { V8Executor() }    桥 + 引擎
- │    ├─ RCTEventEmitterImpl(catalyst)            事件出口
- │    ├─ JSTouchDispatcher(emitter, nvhm)         触摸 -> JS 事件
- │    ├─ rootView.onRootViewSizeChanged = uiManagerModule.updateRootView(...)
- │    └─ uiManagerModule.addRootView()            registerRootView(rootView, 1)
- ├─ setContentView(reactRootView)                 挂到窗口上（此时白屏）
- └─ reactInstanceManager.start("MiniRNApp", bundle)
-      │  post 到 mqt_js 线程
-      ├─ V8.createV8Runtime()
-      ├─ registerJavaMethod("nativeFlushQueueImmediate")   JS → Native
-      ├─ registerJavaMethod("__fbLog")
-      ├─ loadApplicationScript(bundle)                     bundle 里注册组件
-      └─ callFunction("AppRegistry", "runApplication", '["MiniRNApp",{"rootTag":1}]')
-            │  JS 侧
-            ├─ AppRegistry.runApplication(appKey, {rootTag})
-            ├─ ReactNative.render(<App/>, rootTag)
-            │    React 调和 → HostConfig 钩子 → UIManager 命令进队列
-            └─ resetAfterCommit → flushedQueue() → nativeFlushQueueImmediate(json)
-                  │  回到主线程
-                  └─ CatalystInstanceImpl.onFlushFromJs
-                       ├─ 逐条 UIManagerModule.invoke(...)
-                       ├─ 全部完成后 onBatchComplete()
-                       └─ UIImplementation.dispatchViewUpdates(batchId)
-                            ├─ calculateLayout()        Yoga 算一遍
-                            ├─ dispatchUpdates()        每个节点排一个 UpdateLayout
-                            └─ UIViewOperationQueue 依次 execute()
+ ├─ ReactSurfaceView(context)                    根视图（Surface），id = 1
+ ├─ ReactHost(context).attach(surfaceView)       注册 surface / 命中测试 / 触摸回调
+ ├─ setContentView(surfaceView)
+ └─ reactHost.start("MiniRNApp", bundle)         post 到 mqt_js 线程：
+      ├─ FabricJni.nativeCreateRuntime()                 → new jsi::Runtime（QuickJS）
+      ├─ FabricJni.nativeSetPixelRatio(density)          → Yoga 的 pointScaleFactor
+      ├─ FabricJni.nativeSetMountingManager(mountingManager)
+      │     └─ C++ 建 Scheduler，并把 nativeFabricUIManager 挂到 JS global
+      ├─ FabricJni.nativeEvaluate(bundle)                → 跑 bundle（此时只注册组件）
+      └─ 若尺寸已到：startSurfaceLocked(...)
+            ├─ FabricJni.nativeStartSurface(1, w, h)     → 建容器 ShadowNode（tag 1）
+            └─ FabricJni.nativeEvaluate("AppRegistry.runApplication('MiniRNApp',{rootTag:1})")
+                  └─ JS 渲染 → 每个节点 createNode/appendChild → 最后 completeRoot
+                        └─ C++ 布局 + diff → MountingTransaction → MountingManager
 ```
 
-两种时序要点：
-
-- **`addRootView` 早于 JS 启动**：根影子节点必须先存在，JS 才有地方挂东西。
-- **根视图尺寸是"晚到"的**：`onSizeChanged` 触发 `updateRootView` + `onBatchComplete()`，
-  所以在 JS 跑起来之前，日志里会先出现一两次 `calculateLayout(1080x1454)` 这种"空树布局"。
+Surface 的尺寸可能比 bundle 先到、也可能后到，`ReactHost` 用 `pendingWidth/pendingHeight` +
+`surfaceStarted` 两个字段把两种情况都覆盖了（对应官方 `SurfaceHandler` 的 `start()` vs
+`setLayoutConstraints()`）。
 
 ---
 
-## 2. JS 侧：React 是怎么被"接"到原生上的
+## 2. JS 侧：ReactFabric 与 HostConfig
 
-### 2.1 HostConfig：React 的"平台插座"
+React 只认识一份 HostConfig，React Native 的"平台插座"就是它。
 
-`ReactNativeRenderer.js` 导出的 `hostConfig` 是 React 唯一认识的平台接口。
-React 内部（`ReactFiberCompleteWork` / `ReactFiberCommitWork`）在合适的时机调这些钩子，
-我们的实现就是"发一条命令"：
-
-| 钩子 | 什么时候被调 | 我们做什么 |
+| HostConfig 钩子 | Fabric 版做什么 | 对应官方 |
 | --- | --- | --- |
-| `createInstance(type, props)` | `beginWork` 遇到新 host 组件 | `allocateTag()` → `UIManager.createView(tag, type, rootTag, createPayload(props))` |
-| `appendInitialChild` / `appendChild` | 首次 mount / 结构变化 | 改 JS 侧 children 数组 + `UIManager.manageChildren(...)` |
-| `prepareUpdate(inst, type, old, new)` | 怀疑 props 变了 | `node.props = newProps`（留住函数）+ `diffPayload()` 返回差异 |
-| `commitUpdate(...)` | commit 确认要改 | `UIManager.updateView(tag, type, payload)` |
-| `resetAfterCommit()` | 整个 commit 结束 | `flushedQueue()` ← **批量就发生在这里** |
+| `createInstance` | 分配 tag，调 `createNode(tag, type, props, null)` | `ReactFabric.createInstance` |
+| `appendInitialChild` / `appendChild` / `insertBefore` / `removeChild` | 调 `appendChild` / `insertBefore` / `removeChild`，直接改 C++ 的 ShadowNode | 同 |
+| `prepareUpdate` | 拍平 style、只算变化过的键（`ReactNativeAttributePayload.diff`） | 同 |
+| `commitUpdate` | `cloneNodeWithNewProps(node, patch)` —— 不可变节点，返回新节点 | 同 |
+| `resetAfterCommit` | **`completeRoot(surfaceId, rootNode)`** | `ReactFabric.commitRoot` |
+| `appendChildToContainer` | 只改 JS 侧的 `container.child` 指针 | 官方用 childSet |
 
-写的时候必须注意的三点：
+关键点：**提交点只有一个** —— 一次 render 结束、`resetAfterCommit` 里调 `completeRoot`。
+所以"什么时候 flush"这件事在新架构里由 JS 的提交时机决定，C++ 只是被动收到一次完整的树。
 
-1. **钩子里的 `this` 是丢的**。React 会把函数单独取出来调用，所以 `appendChild` 等必须是模块级独立函数。
-2. **`shouldSetTextContent` 返回 `false`**：我们让 `<Text>` 在 JS 层就把 children 拍平成 `text` prop，
-   所以不需要 React 帮忙生成文本节点（RN 走另一条路：文本有独立的 shadow node）。
-3. **必须提供 `scheduleMicrotask`**。react-reconciler 0.29 用它排微任务，缺了就崩在 `ab is not a function`。
-   裸 V8 有 `Promise`，一句 `Promise.resolve().then(cb)` 就够。
+`ReactFabricEventEmitter.js` 提供 `globalThis.__fabricDispatchEvent`，它是 Native 事件进 JS 的唯一入口。
 
-### 2.2 host 节点：JS 侧的"影子"
+---
+
+## 3. C++ 侧：一个 commit 里发生的事
+
+```
+nativeFabricUIManager.completeRoot(surfaceId, root)
+  └─ Scheduler::completeRoot
+       ├─ expandWithRegistry(root)    按 tag 重新拼出"最新版本"的树（见 3.4）
+       ├─ ShadowTree::commit
+       │    ├─ buildYogaNode()        递归建 YogaNode，applyLayoutProps 灌样式
+       │    ├─ YGNodeCalculateLayout  根节点是 EXACTLY (w, h)
+       │    ├─ collectFrames()        递归累加绝对坐标 → tag → Rect
+       │    └─ Differentiator         旧树 vs 新树 → mutation 列表
+       └─ MountingManagerBridge::enqueueMountingTransaction(json)
+```
+
+### 3.1 ShadowNode 是不可变的
+
+`cloneWithProps` / `cloneWithChildren` 都返回**新节点**，旧节点原样不动。
+这就是 diff 的前提：每次 commit 都有"旧树"和"新树"可比较。
+
+### 3.2 ComponentDescriptor 负责"一种组件怎么变成 Yoga 样式"
+
+`applyLayoutProps(node, yogaNode, density)` 把 props 里的 flex 家族、`width/height/min/max`、
+`margin/padding`、`position`、`aspectRatio` 灌进 YogaNode。长度值有三种形态：数字（dp，要 × density）、
+`"50%"`、`"auto"`，分别对应 Yoga 的三种接口。
+
+`RCTText` 的 descriptor 额外返回 `needsMeasureFunction() = true`，见第 4 节。
+
+### 3.3 Differentiator 只做六类 mutation
+
+`Create` / `Insert` / `Remove` / `UpdateProps` / `UpdateLayout` / `Delete`，顺序固定：
+先建、再插、再改属性、再改布局、最后删。
+
+三个工程细节：
+
+- 容器节点（tag 1）永不参与增删，它对应 SurfaceView；
+- `UpdateLayout` 发的是**相对父节点**的坐标（Yoga 给的是绝对坐标，Android 的 `layout()` 要相对坐标）；
+- **新建节点也要发一次 layout** —— 否则 View 建出来没 measure 过，屏幕上什么都没有。
+
+### 3.4 tag → 最新节点 这张表
+
+官方 Fabric 是持久化模式（childSet）：`appendChild` 返回新集合，`completeRoot` 收到的是完整集合，
+所以节点永远不会过期。我们简化成"原地改节点"，那么父节点里存的孩子指针可能过期，
+因此 `Scheduler` 维护一张 `tag → 最新 ShadowNode` 的表，提交时从根按 tag 重新接一遍
+（`expandWithRegistry`）。这是本项目**最大的简化点**，官方没有这张表。
+
+---
+
+## 4. 文本为什么必须跨一次 JNI
+
+文本的高度只能由平台的排版引擎算：Android 是 `StaticLayout`，iOS 是 CoreText。
+所以 Yoga 的 measure 回调会从 C++ 回到 Java：
+
+```
+YGNodeSetMeasureFunc(yogaNode, measureTextNode)     // ShadowTree.cpp
+  └─ TextMeasurement::measure(text, fontSizeSp, bold, maxWidthPx)   // JNI
+       └─ TextMeasurementHelper.measure(...)        // Kotlin：StaticLayout 量一次
+```
+
+官方叫 `TextLayoutManagerDelegate` / `ParagraphShadowNode`，思路完全一样，只是它的缓存与
+AttributedString 处理复杂得多。
+
+注意别把这里和"JS 主动 `measure()`"混为一谈：这是布局期的**同步**回调，不经过 JS；
+JS 侧的 `ref.measure` 是另一条通道，为什么需要它见 5.2。
+
+---
+
+## 5. Java 侧：MountingManager 与触摸
+
+- `MountingManager.enqueueMountingTransaction(json)`：C++ 在 JS 线程调用，这里 `post` 到主线程，
+  再逐条执行 mutation —— 对应官方 `FabricMountingManager` / `SurfaceMountingManager`。
+- `create` → `ViewManager.createViewInstance()` + `updateProperties`；`layout` → `measure(EXACTLY) + layout`；
+  `insert` 前会先把子 View 从旧父节点摘下来（否则 `addView` 抛 "already has a parent"）。
+- `ReactSurfaceView`：`onSizeChanged` 上报尺寸，`dispatchTouchEvent` 命中 tag 后交给 C++。
+- 事件路径：`ReactSurfaceView` → `MountingManager.findTargetTagForTouch`（从根递归 `getHitRect`）
+  → `FabricJni.nativeDispatchEvent` → `Scheduler::dispatchEvent` → JS `__fabricDispatchEvent`
+  → 冒泡找到 `onTouchEnd` → `setState` → 新的一次 commit。
+
+### 5.1 命中在原生侧：JS 只收 targetTag
+
+找"这一下点到了谁"从来不是 JS 的事。三套实现都放在原生：
+
+| | 命中实现 | 交给 JS 的内容 |
+| --- | --- | --- |
+| 本项目 Paper（`main`） | `TouchTargetHelper.findTargetTagForTouch`：递归真实 View，比 `child.left/top/right/bottom` | `receiveEvent(targetTag, "topTouchEnd", {x, y})` |
+| 本项目 Fabric（本分支） | `MountingManager.findTargetTagForTouch`：递归 `getHitRect` | `nativeDispatchEvent(tag, "topTouchEnd", payload)` |
+| 官方 Paper | `JSTouchDispatcher` → `TouchTargetHelper.findTargetTagForTouch(x, y, ViewGroup)` → `TouchEvent.obtain(surfaceId, targetTag, ...)` | `targetTag` + 坐标 |
+
+官方 0.7x 的命中也走真实 View（`viewGroup.getChildAt`、`view instanceof ViewGroup`），不是影子树。
+所以 **JS 侧不存在"为了命中而 measure"的代码** —— 本项目 `main` 里 `git grep measure packages/` 是空的。
+
+### 5.2 那官方 JS 为什么还要调 measure：判按压区是否滑出
+
+官方 `Pressability`（`Touchable`/`Pressable` 的真身）在状态机进入"按压中"时量一次 responder 自己的绝对矩形：
 
 ```js
-{ tag, type, props, children, parent }
-```
-
-它**不对应任何原生对象**，只做三件事：记住 `tag`（命令里的身份）、记住 `children` 顺序
-（`manageChildren` 用的是**下标**，而下标只有 JS 知道）、记住 `props`（事件回调 + 下次 diff 的旧值）。
-
-这也解释了一个常被误解的点：**tag 是 JS 分配的**（`allocateTag` 从 2 开始），根视图的 tag 才是 Native 给的 1。
-
-### 2.3 哪些 props 过桥
-
-`createPayload(props)` —— 对应 RN 的 `ReactNativeAttributePayload.create`：
-
-- `style` 先 `StyleSheet.flatten` 拍平，再逐键取出；
-- **函数一律丢掉**（`onTouchStart` 这类只活在 JS 的 host 节点上，事件回来时按 tag 找节点取函数）；
-- `null` / `undefined` 丢掉；
-- 其余（`text`、`color`、`flex`…）原样过桥。
-
-所以"JS 传了 props、原生只收到一部分"是设计，不是 bug。
-
----
-
-## 3. 桥协议
-
-### 3.1 JS → Native
-
-一次 commit = 一个批次，payload 形状：
-
-```jsonc
-{
-  "batchId": 1,
-  "calls": [
-    ["UIManager", "createView", [2, "RCTText", 1, {"color":"#FFFFFF","fontSize":24,"fontWeight":"700","text":"Hello MiniRN"}]],
-    ["UIManager", "createView", [3, "RCTView", 1, {"flex":1,"backgroundColor":"#3B6BFF","alignItems":"center","justifyContent":"center"}]],
-    ["UIManager", "manageChildren", [3, [], [], [2], [0], []]],
-    ["UIManager", "manageChildren", [1, [], [], [3], [0], []]]
-  ]
+// Libraries/Pressability/Pressability.js
+_measureResponderRegion(): void {
+  if (this._responderID == null) return;
+  if (typeof this._responderID === 'number') {
+    UIManager.measure(this._responderID, this._measureCallback);   // Paper：过桥
+  } else {
+    this._responderID.measure(this._measureCallback);              // ref 形式
+  }
 }
+
+_measureCallback = (left, top, width, height, pageX, pageY) => {
+  if (!left && !top && !width && !height && !pageX && !pageY) return;
+  this._responderRegion = { bottom: pageY + height, left: pageX, right: pageX + width, top: pageY };
+};
 ```
 
-- `MessageQueue.enqueueNativeCall(module, method, args)` 只往 `queue` 里塞；
-- `flushedQueue()` 才 `JSON.stringify` 后调 Native 注入的 `nativeFlushQueueImmediate`；
-- RN 会把 module/method 换成数字 id 再序列化，我们直接传字符串（更易读）。
+它要的是"手指滑出多远算取消"：`_isTouchWithinResponderRegion` 拿上面的矩形叠加 `hitSlop` 与
+`pressRectOffset` 来判断。target 是原生给的，**按压区的判定是 JS 自己的配置与状态机**，所以框得 JS 自己量。
+注意触发点不是按下，而是每次进入激活态（`isInitialTransition || isActivationTransition` 都会重测）——
+因为它要的是"判断那一刻"的框。
 
-三个 UI 方法的签名严格照抄 RN：
+回调签名能对上：Paper 的 `MeasureOperation` 是 `mCallback.invoke(0, 0, width, height, x, y)`
+（前两个参数恒为 0），`Pressability` 正好用 `pageX/pageY` 建矩形。`UIImplementation.measure` 里那句
+"called by the implementation of JS touchable interface" 说的就是这件事，**不是命中测试**。
 
-```
-createView(int tag, String className, int rootViewTag, ReadableMap props)
-updateView(int tag, String className, ReadableMap props)
-manageChildren(int viewTag, int[] moveFrom, int[] moveTo,
-               int[] addChildTags, int[] addAtIndices, int[] removeFrom)
-```
+本项目没有 `Pressability`、没有 `hitSlop` / `pressRetentionOffset` / 长按，`onTouchEnd` 直接触发，
+所以 `main` 与 `fabric-quickjs` 都没实现 measure，也不缺它。要做真的 `Touchable`，才需要补这条通道。
 
-`manageChildren` 用下标而不是对象引用，是因为**原生侧不认识 JS 的对象**；两边各维护一份有序
-children 列表，靠"下标 + tag"对齐。删除必须按**降序**删，否则前面删一个、后面全错位。
+### 5.3 为什么不在下发 target 时顺手把尺寸带下去
 
-### 3.2 Native → JS
+看起来更省，但四个原因让它不划算：
 
-唯一入口，名字和 RN 完全一致：
+1. **频率不对**：touch 是高频通道（拖动 60~120 event/s，每个都要 JSON 序列化 + 跨线程 + 派发），
+   `measure` 是一次性查询（量一次，结果缓存在 `_responderRegion`，之后只做数值比较）。
+2. **值会过期**：DOWN 那一刻的框，到手势判定时可能已经变了（键盘弹出、列表滚动、旋转、inset 变化）。
+   `measure` 是"用时现问"，读的是最新已提交布局。
+3. **协议不该背布局的债**：`targetTag` 是所有 touch 都要的（决定冒泡起点），框只有少数库在少数时刻要；
+   `nativeEvent` 是跨两代架构、被所有三方库依赖的公开契约，而 `TouchEvent` 还是池化对象，加字段等于每帧都写一遍。
+   更要紧的是，那会让事件系统去依赖布局系统。
+4. **坐标系不够用**：`measure`（相对 rootView）/ `measureInWindow`（含状态栏的屏幕坐标）/
+   `measureLayout(ancestorTag)`（相对任意祖先）三个方法，一个字段表示不了；而且 measure 返回 DIP
+   （`PixelUtil.toDIPFromPixel`），事件里的 `pageX` 是 px。
 
-```js
-globalThis.__fbBatchedBridge.callFunctionReturnFlushedQueue('RCTEventEmitter', 'receiveEvent', '[2,"topTouchStart",{...}]')
-```
+已经有"顺势推"的机制：`onLayout` —— 布局完成/变化时推一次**相对父容器**的框。它覆盖不了绝对坐标，
+也不在手势途中更新，所以替代不了 measure。
 
-语义也一样：**调完顺手把 JS 攒下的命令刷回 Native**（所以 Native 主动调 JS 之后，
-JS 如果顺手改了状态，这一批也会跟着回来）。
-
-### 3.3 为什么必须序列化
-
-`nativeFlushQueueImmediate` 的参数是字符串而不是对象，原因只有两个：
-
-- **跨线程**：V8 堆上的对象不能给主线程的 Java 直接引用；
-- **跨语言**：Java 拿不到 JS 的闭包、原型链、`Map`。
-
-RN 里所有"参数必须可序列化"的限制（不能传函数、不能传循环引用、事件参数只能是基础类型）都源自这里。
-新架构（JSI）把这一步换成 C++ 直接持有对象，这就是 Fabric 快的一个原因。
+到了 Fabric，这件事才真的变便宜：树在 C++ 里，取 metrics 不必过桥，于是"顺手带下来"从"每帧多编码一份几何"
+变成了"进程内读一次"。
 
 ---
 
-## 4. 原生侧：三个对象、三棵树
+## 6. 与官方 Fabric 的对照
 
-收到一批命令后，实际发生的事分在两个阶段，对应两个对象：
-
-| 阶段 | 对象 | 干什么 |
-| --- | --- | --- |
-| 命令到达时 | `UIImplementation` | 只改**影子树**、往队列里排**视图操作**。不碰像素 |
-| 批次结束时 | `UIViewOperationQueue` | 依次执行操作，由 `NativeViewHierarchyManager` 改**真实 View** |
-
-中间还有一个"第三棵树"：**Yoga 树**。`ReactShadowNodeImpl.addChildAt` 里两个动作必须一起做：
-
-```kotlin
-children.add(index, child)                      // ① 影子树的 children（顺序 = JS 的顺序）
-yogaNode.addChildAt(child.yogaNode, index)      // ② Yoga 子树（布局用）
-```
-
-真实 View 树则在 `NativeViewHierarchyManager.manageChildren` 里由 `ViewGroup.addView(view, index)` 维护。
-
-**三棵树必须同构**。第一版只改了 ① 和 ③、忘了 ②，结果 View 都在但 Yoga 树是空的，
-`calculateLayout` 什么都算不出来，所有盒子 0×0 —— 屏幕一片白。这是整个项目最值得记住的 bug：
-**布局结构和显示结构是两套东西，必须同步维护**。
-
-### 4.1 影子节点
-
-```kotlin
-open class ReactShadowNodeImpl {
-  var reactTag: Int
-  var rootTag: Int
-  var viewClassName: String
-  var isRootNode: Boolean
-  val yogaNode: YogaNode = YogaNode.create()
-  var widthMeasureSpec / heightMeasureSpec: Float   // 根节点用：可用空间
-  fun addChildAt(child, index) / removeChildAt(index)
-  open fun updateProperties(props: ReactStylesDiffMap?)   // 子类分流
-  fun calculateLayout()                            // 只在根上调用
-  fun dispatchUpdates(absoluteX, absoluteY, queue)  // 递归排 UpdateLayout
-}
-```
-
-`LayoutShadowNode` 才是"吃属性"的那一层，方法名和 RN 一样（`setWidth(Dynamic)`、`setFlex(float)`…），
-统一在 `when (key)` 里按 dp → px 之后调 Yoga。**这就是"样式 → Yoga"的全部魔法**。
-
-### 4.2 视图操作队列
-
-`UIViewOperationQueue` 里有四个内部类，和 RN 一一对应，`dispatchViewUpdates(batchId)` 时按序执行：
-
-| Operation | 落到 NVHM 的哪个方法 |
+| 本项目 | 官方 RN 0.73 Fabric |
 | --- | --- |
-| `CreateViewOperation` | `createView(tag, className, rootTag, initialProps)` → `view.id = tag` |
-| `UpdatePropertiesOperation` | `updateProperties(tag, className, props)` |
-| `ManageChildrenOperation` | `manageChildren(tag, removeAt, viewsToAdd, tagsToDelete)` |
-| `UpdateLayoutOperation` | `updateLayout(parentTag, tag, x, y, w, h)` |
+| `jsi/jsi.h`（迷你 JSI，只包 QuickJS） | `ReactCommon/jsi`（Hermes/JSC/V8 多实现） |
+| `react/fabric/FabricUIManagerBinding.cpp` | `react/renderer/uimanager/UIManagerBinding.cpp` |
+| `react/renderer/scheduler/Scheduler.cpp` | `react/renderer/scheduler/Scheduler.cpp` |
+| `react/renderer/core/ShadowTree.cpp` | `react/renderer/core/ShadowTree.cpp` |
+| `react/renderer/mounting/Differentiator.cpp` | `react/renderer/mounting/Differentiator.cpp` |
+| `react/renderer/mounting/MountingTransaction.h` | 同名文件（结构化对象，不走 JSON） |
+| `fabric/MountingManager.kt` | `fabric/mounting/MountingManager.java` + `FabricMountingManager` |
+| `fabric/ReactSurfaceView.kt` | `ReactSurfaceView` + `SurfaceMountingManager` |
+| `ReactFabric.js` | `Libraries/Renderer/implementations/ReactFabric-prod.js` |
+| QuickJS | Hermes |
+| Yoga 官方源码（静态库） | Yoga 官方源码 |
 
-**顺序很重要**：先建、再改属性、再改结构、最后写 frame。
-反过来就会 layout 一个还不存在的 View。
+刻意的简化（都在代码注释里标了）：
 
----
+1. 持久化模式 → 原地改节点 + `tag → 最新节点` 表；
+2. `completeRoot` 传的是根节点（不是 childSet）；
+3. C++ → Java 这一跳仍然是 JSON（官方是结构化 JNI 调用）；JS → C++ 已经是 JSI，**没有 JSON**；
+4. 事件没有坐标变换、没有 pointer events、没有优先级与批量合并；
+5. 没有 `ShadowTreeRegistry` / 多 Surface / 状态更新（`updateState`）；
+6. 文本只有单一样式，没有 attributed string；
+7. 事件在主线程直接调 QuickJS（官方 Paper 用 `jsHandler.post`、官方 Fabric 用 `EventQueue` + `EventBeat`，两代都跨线程）；
+8. JS 侧仍留 `{ tag, type, props, node, parent }` 副本（只服务事件冒泡；官方把 fiber 句柄交给 C++）；
+9. 测量不缓存 layout：`ReactTextView.onDraw` 按 View 宽度重建 `StaticLayout`，靠 `TextMeasurementHelper` 的 `ceil(width)+1` 兜底对齐断行；
+10. 没有 JS 侧的 `measure` / `measureLayout`（官方供 `Pressability` 与业务代码查询几何用），本项目没有 press 状态机，见 5.1–5.3。
 
-## 5. 布局：LayoutShadowNode 与文本测量
-
-### 5.1 样式 → Yoga
-
-| JS 样式 | Yoga API |
-| --- | --- |
-| `flexDirection: 'row'` | `setFlexDirection(YogaFlexDirection.ROW)` |
-| `justifyContent: 'center'` | `setJustifyContent(YogaJustify.CENTER)` |
-| `flex: 1` | `setFlex(1f)` |
-| `width: '50%'` | `setWidthPercent(50f)` |
-| `width: 'auto'` | `setWidthAuto()` |
-| `margin: 'auto'` | `setMarginAuto(edge)` |
-| `position: 'absolute'` | `setPositionType(ABSOLUTE)` |
-
-注意 `alignItems` 默认是 **stretch**（flexbox 的规矩），所以 demo 里蓝色 View 不写 `width: '100%'` 也能横向撑满。
-
-### 5.2 文本为什么必须回调
-
-Yoga 是纯布局引擎，它**不知道"Hello MiniRN"这几个字母有多宽**。所以：
-
-1. `ReactTextShadowNode` 在构造时 `yogaNode.setMeasureFunction { … }`；
-2. Yoga 算到它时，把"可用宽度 + 模式"回调进来；
-3. 我们用 `TextPaint` + `StaticLayout` 真量一次，`YogaMeasureOutput.make(w, h)` 还回去。
-
-```
-measureText("Hello MiniRN") -> 372x73 (avail=1080.0, mode=AT_MOST)
-```
-
-`AT_MOST` 表示"最多给你 1080px"，文字没超，所以量出 372px。
-
-两个细节：
-
-- **文本节点更新内容后要手动 `yogaNode.dirty()`** —— 父类看不到"字符串变了"这件事。
-- **测量和绘制必须用同一套排版**，所以 `TextLayoutManager.buildLayout()` 被两边共用；
-  否则会出现"量出来 372、画出来被截断"的问题。
-
-### 5.3 `onLayout` 为什么是空的
-
-```kotlin
-override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) = Unit
-```
-
-因为位置是 Yoga 算好后由 `NativeViewHierarchyManager.updateLayout` 直接 `view.layout(...)` 写进去的。
-Android 的 `onLayout` 如果照着 `MeasureSpec` 再排一遍子视图，就会把 Yoga 算好的 frame 覆盖掉。
-`onMeasure` 同理，直接 `setMeasuredDimension(MeasureSpec.getSize(...))` —— **布局权威只有 Yoga 一个**。
+这些简化意味着：**官方 Fabric 的收益不能整体记到本项目头上**，逐项对照见第 7 节。
 
 ---
 
-## 6. mount：UpdateLayoutOperation 到真实 View
+## 7. 和 Paper 版的差别（以及"哪些好处本项目没拿到"）
 
-`NativeViewHierarchyManager.updateLayout` 干两件事：
+差别要分两层看：**官方 Paper → 官方 Fabric 换掉了什么**，以及**本项目落地到哪一步**。
 
-```kotlin
-view.measure(
-  View.MeasureSpec.makeMeasureSpec(width, EXACTLY),
-  View.MeasureSpec.makeMeasureSpec(height, EXACTLY)
-)
-view.layout(x, y, x + width, y + height)
-```
+| 维度 | 官方 Paper | 官方 Fabric | 本项目当前 |
+| --- | --- | --- | --- |
+| JS → Native | `MessageQueue` 攒批 + JSON 过桥 | JSI 同步调用 | ✅ 已实现 |
+| 影子树 | Java `ReactShadowNodeImpl`（可变） | C++ `ShadowNode`（不可变） | ✅ 已实现 |
+| 布局 | Yoga Java 门面 + JNI | Yoga C++（静态库） | ✅ 已实现 |
+| 更新计算 | JS 侧算 `manageChildren` | C++ `Differentiator` | ✅ 已实现 |
+| 结构提交 | 下标 + tag 列表 | childSet 持久化 | ❌ 原地改 + `tag → 最新节点` 表 |
+| 下发 Java | `UIViewOperationQueue` 延迟队列 | 结构化 JNI | ❌ JSON |
+| 事件 | `RCTEventEmitter.receiveEvent`（桥 + FIFO 队列） | `EventQueue` + `EventBeat`（同样跨线程） | ❌ 主线程直调 QuickJS |
+| 可中断 | 无 | 有（lane + 时间切片） | ❌ `LegacyRoot` |
+| JS 引擎 | V8（j2v8） | Hermes | QuickJS（quickjs-ng） |
 
-- 先 `measure(EXACTLY)`：让 Android 认可这个尺寸（否则 `layout()` 之后 `getWidth()` 还是旧的）；
-- 再 `layout(...)`：dy 位置直接写死。
+Paper 版的完整代码在 `main` 分支（`git checkout main` 可取回）。
 
-坐标是**相对父节点**的：`ReactShadowNodeImpl.dispatchUpdates(absoluteX, absoluteY, queue)` 往下递归时
-传的是 `enqueueUpdateLayout(parentTag, tag, screenX, screenY, w, h)`，而 `layout()` 的入参天然是相对父节点，
-所以中间不需要再做绝对/相对坐标换算。
+**为什么官方的 JSON 批量桥会掉帧**：一次交互要经历
+"JS 序列化 → 跨线程投递 → 反序列化 → Java 侧再算布局 → 再投递到 UI 线程"，
+每一跳都是可观测的延迟；而且整批是 FIFO、没有优先级，手指的触摸会和低优先级更新一起排队。
 
----
+官方 Fabric 拆掉的是其中的「序列化 / 反序列化」和「Java 侧再算一遍布局」，并把事件改成带优先级、可合并、可同步 flush 的队列 —— **但线程边界仍然存在**（JS 线程 ↔ UI 线程），这点和 Paper 一样。
 
-## 7. 反向通道：事件
-
-```
-手指按下
- └─ ReactRootView.dispatchTouchEvent(MotionEvent)
-      └─ JSTouchDispatcher.handleTouchEvent(event, rootView)
-           ├─ ACTION_DOWN: TouchTargetHelper.findTargetTagForTouch(x, y, rootView)   // 最深的带 id 的子 View
-           ├─ ACTION_UP:   沿用 DOWN 时记下的 targetTag
-           └─ dispatchEvent(TouchEventType.START/END/CANCEL)
-                ├─ 坐标换成 dp（locationX/locationY 相对目标视图）
-                └─ RCTEventEmitter.receiveEvent(tag, "topTouchStart", {…})
-                     └─ callFunction("RCTEventEmitter", "receiveEvent", argsJson)
-                          └─ JS 侧 RCTEventEmitter.receiveEvent
-                               ├─ 按 tag 找 host 节点
-                               ├─ topTouchStart -> onTouchStart
-                               └─ 从命中节点向上冒泡，找到第一个函数就调用
-```
-
-demo 里这条链是闭合的：`<Text onTouchEnd={...}>` → `setState` → 一次新的 commit →
-`UIManager.updateView(3, "RCTView", {backgroundColor})` → `UpdatePropertiesOperation` →
-`ReactViewGroup.setBackgroundColor()`。日志里就是 `<- batch 2：1 次调用` 那一段。
-
-要点：
-
-- **`TouchTargetHelper` 读的是 `View.getId()`**，这正是 `NativeViewHierarchyManager.createView` 里
-  `view.id = tag` 的原因 —— RN 也是这么干的。
-- **命中在原生、冒泡在 JS**。RN 的 responder 系统（`onStartShouldSetResponder`）也完全在 JS 层。
-- **事件里只放可序列化的字段**（坐标、tag、时间戳），JS 侧再包装成带 `currentTarget` 的对象
-  —— 这就是 RN `SyntheticEvent` 的由来（它还要做池化和优先级）。
+本项目只走到了这条链路的前半段：JS → C++ 不再序列化、布局在 C++ 里算完；C++ → Java 仍是 JSON，事件仍要跨线程（而且是直接在主线程调 JS，比两代官方都"省"，代价是 QuickJS 被跨线程使用，不安全）。所以"Fabric 更快"这类收益属于官方实现，本项目目前只证明了主干能跑通。
 
 ---
 
-## 8. 单位：dp 与 px
+## 8. 踩过的坑
 
-- JS 里写的数字都是 **dp**（RN 的逻辑像素）。
-- `PixelUtil.toPixelFromDIP()` 在属性进入 Yoga 前统一换算，所以 Yoga 的世界里全是 px。
-- `fontSize` 用 `toPixelFromSP`（跟系统字体缩放走，和 RN 一致）。
-- 回传给 JS 的触摸坐标要 `/ density` 换回 dp。
-
-"边界上换算一次、内部只用一种单位"，RN 也是这么做的（`PixelUtil` + `YGNodeStyleSetXxx`）。
-
----
-
-## 9. 踩过的坑
-
-| 现象 | 原因 | 解决 |
-| --- | --- | --- |
-| `ab is not a function` | React scheduler 需要 `setTimeout`，裸 V8 没有 | `polyfills.js` 补，且在 bundle 最前面执行 |
-| `YGNodeMarkDirty` 抛 C++ 异常 → SIGABRT | Yoga 规定只有带 measure 函数的叶子才能手动 `dirty()` | 只在 `ReactTextShadowNode` 里 `dirty()` |
-| 屏幕全白，View 都在但尺寸 0 | `manageChildren` 只同步了影子树和 View 树，忘了 Yoga 树 | 三棵树一起改 |
-| `createView` 的 rootTag 变成 `null` | 想从容器对象上取 rootTag，但 `createInstance` 拿不到容器 | 用模块级 `currentRootTag`（`render()` 时赋值） |
-| `runApplication` 报"没有注册名为 [object Object] 的应用" | 把整个 `{appKey, rootTag}` 当成一个参数传了 | `runApplication(appKey, {rootTag})`，两个参数 |
-| **JS 里 `console.log` 全静默** | j2v8 的 `console.log` 是个空实现，不报错也不输出 | `polyfills.js` 把 `console.*` 接到 Native 的 `__fbLog` |
-| 状态栏蓝、内容白 | Native 和 JS 都起来了，问题一定在布局/上屏 | 打开 `LOG_LAYOUT`，打印影子树一眼定位 |
-| Kotlin 报 "Descriptor wasn't found for declaration SCRIPT" | vendored 的 Yoga 目录里带了 `build.gradle.kts`，被当 Kotlin 脚本编译 | 删掉无关构建文件 |
-
-调试建议：`UIImplementation.LOG_LAYOUT = true`、`UIViewOperationQueue.LOG_OPS = true`、
-`ReactTextShadowNode.LOG_MEASURE = true` 三个开关，能看到每一批的命令、每个盒子量出来的尺寸、
-以及布局后的整棵树。比断点好用得多。
+1. **NDK 版本**：`:fabric` 必须固定 `ndkVersion '27.2.12479018'`。NDK 25 的 libc++ 没有
+   `std::bit_cast` / `std::floating_point`，Yoga 编不过。
+2. **Yoga 缺 `<bit>`**：Yoga 用了 `std::bit_cast` 却没 include，NDK 的 libc++ 不间接带出来，
+   编译时加 `-include bit`。
+3. **Yoga 3.x 是 edge 版 API**：没有 `YGNodeStyleSetPaddingHorizontal`，只有
+   `YGNodeStyleSetPadding(node, YGEdgeHorizontal, v)`；`*Auto` 变体只接受两个参数。
+4. **CMake 的 GLOB 不跟踪新文件**：新增 .cpp 后如果 1 秒就"失败"，先 `rm -rf .cxx` 重新 configure。
+5. **QuickJS 的 magic 回调**：要用 `JS_NewCFunctionMagic(ctx, fn, name, 0, JS_CFUNC_generic_magic, index)`，
+   `JS_NewCFunction2` 不支持带 magic。
+6. **`appendChild` 丢弃返回值**：ReactFabric 不接 `appendChild` 的返回值，所以父节点的新版本必须
+   写回它自己的 wrapper（`replaceHostObjectPayload`）。
+7. **props 更新是补丁不是替换**：`cloneNodeWithNewProps` 收到的是 diff，必须先合并旧 props；
+   否则 `flex: 1` 会丢，色块塌成一条。
+8. **新建节点也要发 layout**：只发 create 不发 layout，View 就没尺寸（白屏）。
+9. **`addView` 前先 detach**：同一个子 View 换位置时，不先 `removeView` 会抛异常。
 
 ---
 
-## 10. 新旧架构的模块对照
+## 9. 想继续深入，看这些
 
-| 本项目（Paper 形状） | 老架构 RN | 新架构 RN（Fabric/JSI） |
-| --- | --- | --- |
-| `ReactNativeRenderer.js` | `ReactNativeRenderer` 的 HostConfig | `ReactFabricHostConfig` |
-| `MessageQueue.js` | `MessageQueue` / `Batcher` | JSI（无桥） |
-| `UIManager.js` | `UIManager.js` → `UIManagerModule` | `ReactNativePrivateInterface` + C++ UIManager |
-| `CatalystInstanceImpl.kt` | `CatalystInstanceImpl` | `ReactInstance` + `HermesInstance` |
-| `UIManagerModule.kt` | `UIManagerModule` | `Scheduler` + `MountingCoordinator` |
-| `UIImplementation.kt` | `UIImplementation` | `SurfaceMountingManager` |
-| `UIViewOperationQueue.kt` | `UIViewOperationQueue` | （无队列，直接 mount） |
-| `NativeViewHierarchyManager.kt` | `NativeViewHierarchyManager` | `SurfaceMountingManager` 的 view 操作 |
-| `ReactShadowNodeImpl.kt` / `LayoutShadowNode.kt` | 同名 | `ShadowNode` 家族（C++） |
-| `ReactViewGroup.kt` | `ReactViewGroup` | `AndroidView` |
-| `ReactTextView.kt` / `ReactTextShadowNode.kt` | 同名 | `ParagraphShadowNode` / `TextLayoutManager` |
-| `TouchTargetHelper` / `JSTouchDispatcher` | 同名 + `RCTEventEmitter` | `EventEmitter` + `PointerEvents` |
-| `polyfills.js` | `InitializeCore` / `JSTimers` / `console` | 同名 |
-
----
-
-## 11. 想继续深入，看这些
-
-按理解成本从低到高：
-
-1. **README 第 7 节的练习题**：加样式、加组件、让事件可用、加 ScrollView。
-2. **`manageChildren` 的完整语义**：`moveFrom/moveTo`（reorder）、以及为什么必须 `removeAt` 降序。
-3. **`NativeViewHierarchyOptimizer`**：RN 怎么把"只有样式、没有事件"的节点折叠掉，减少真实 View 数量。
-4. **富文本**：`<Text>` 嵌套 `<Text>` 在 RN 里怎么变成一个 `ParagraphShadowNode` + 多个 `TextShadowNode`。
-5. **Yoga 本身**：`calculateLayout` 的主循环、measure/baseline 回调、errata。
-6. **新架构**：JSI 怎么做到零序列化、`ShadowNode` 树怎么支持并发渲染、`MountingCoordinator` 为什么能保证一致。
-7. **动画**：`Animated` 的 native driver 为什么能绕过桥（把插值交给原生侧做）。
+- `react/renderer/core/ShadowNode.h` —— 不可变节点，Fabric 的地基；
+- `react/renderer/mounting/Differentiator.cpp` —— 世界上最朴素的"树 diff"；
+- `FabricUIManagerBinding.cpp` —— 官方 `UIManagerBinding` 的迷你版，能看清 JS 调 C++ 的边界在哪；
+- 官方源码：`ReactCommon/react/renderer/`、`ReactAndroid/src/main/jni/react/fabric/`、
+  `packages/react-native/Libraries/Renderer/implementations/ReactFabric-prod.js`。

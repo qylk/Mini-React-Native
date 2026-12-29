@@ -5480,60 +5480,8 @@
   // packages/mini-rn/AppRegistry.js
   var import_react = __toESM(require_react(), 1);
 
-  // packages/mini-rn/ReactNativeRenderer.js
+  // packages/mini-rn/ReactFabric.js
   var import_react_reconciler = __toESM(require_react_reconciler(), 1);
-
-  // packages/mini-rn/MessageQueue.js
-  var nativeFlushQueueImmediate = globalThis.nativeFlushQueueImmediate;
-  var nativeLog = globalThis.__fbLog;
-  if (typeof nativeFlushQueueImmediate !== "function") {
-    throw new Error(
-      "[mini-rn] \u627E\u4E0D\u5230 Native \u6CE8\u5165\u7684 nativeFlushQueueImmediate\uFF0C\u8BF4\u660E bundle \u4E0D\u662F\u88AB\u5BBF\u4E3B\u52A0\u8F7D\u7684"
-    );
-  }
-  var queue = [];
-  var batchId = 0;
-  function enqueueNativeCall(module, method, args) {
-    queue.push([module, method, args]);
-  }
-  function flushedQueue() {
-    if (queue.length === 0) return;
-    const calls = queue;
-    queue = [];
-    nativeFlushQueueImmediate(JSON.stringify({ batchId: ++batchId, calls }));
-  }
-  function log(...args) {
-    const text = args.map((a) => typeof a === "string" ? a : JSON.stringify(a)).join(" ");
-    if (typeof nativeLog === "function") nativeLog(text);
-    else console.log(text);
-  }
-
-  // packages/mini-rn/UIManager.js
-  var UIManager = {
-    createView(tag, className, rootTag, props) {
-      enqueueNativeCall("UIManager", "createView", [tag, className, rootTag, props]);
-    },
-    updateView(tag, className, props) {
-      enqueueNativeCall("UIManager", "updateView", [tag, className, props]);
-    },
-    /**
-     * moveFrom/moveTo：调换顺序（我们暂不支持，传空数组）
-     * addChildTags/addAtIndices：把子节点插到指定下标
-     * removeAtIndices：按索引删除（Native 侧会降序执行）
-     */
-    manageChildren(tag, moveFrom, moveTo, addChildTags, addAtIndices, removeAtIndices) {
-      const noop = moveFrom.length === 0 && moveTo.length === 0 && addChildTags.length === 0 && removeAtIndices.length === 0;
-      if (noop) return;
-      enqueueNativeCall("UIManager", "manageChildren", [
-        tag,
-        moveFrom,
-        moveTo,
-        addChildTags,
-        addAtIndices,
-        removeAtIndices
-      ]);
-    }
-  };
 
   // packages/mini-rn/StyleSheet.js
   var registry = /* @__PURE__ */ new Map();
@@ -5571,17 +5519,46 @@
   }
   var StyleSheet_default = { create, flatten, normalize };
 
-  // packages/mini-rn/ReactNativeRenderer.js
+  // packages/mini-rn/ReactNativePrivateInterface.js
+  function getFabricUIManager() {
+    const uiManager = globalThis.nativeFabricUIManager;
+    if (!uiManager) {
+      throw new Error(
+        "[mini-rn] \u627E\u4E0D\u5230 nativeFabricUIManager\uFF1Abundle \u4E0D\u662F\u88AB Fabric \u5BBF\u4E3B\u52A0\u8F7D\u7684"
+      );
+    }
+    return uiManager;
+  }
+
+  // packages/mini-rn/ReactFabricEventEmitter.js
+  var nodes = /* @__PURE__ */ new Map();
+  function registerNode(instance) {
+    nodes.set(instance.tag, instance);
+  }
+  function unregisterNode(tag) {
+    nodes.delete(tag);
+  }
+  function propNameForEvent(eventName) {
+    const base = eventName.startsWith("top") ? eventName.slice(3) : eventName;
+    return "on" + base.charAt(0).toUpperCase() + base.slice(1);
+  }
+  globalThis.__fabricDispatchEvent = function(tag, eventName, payloadJson) {
+    const propName = propNameForEvent(eventName);
+    const params = payloadJson ? JSON.parse(payloadJson) : {};
+    let node = nodes.get(tag);
+    while (node) {
+      const handler = node.props && node.props[propName];
+      if (typeof handler === "function") {
+        handler(__spreadProps(__spreadValues({}, params), { type: eventName, target: tag, currentTarget: node.tag }));
+        return;
+      }
+      node = node.parent;
+    }
+  };
+
+  // packages/mini-rn/ReactFabric.js
   var EMPTY_CONTEXT = {};
   var nextReactTag = 2;
-  function allocateTag() {
-    return nextReactTag++;
-  }
-  var nodes = /* @__PURE__ */ new Map();
-  var currentRootTag = 1;
-  function getHostNode(tag) {
-    return nodes.get(tag);
-  }
   function createPayload(props) {
     const payload = {};
     const style = StyleSheet_default.flatten(props && props.style);
@@ -5615,87 +5592,97 @@
     }
     return diff;
   }
-  function appendChildImpl(parent, child) {
-    const index = parent.children.length;
-    parent.children.push(child);
-    child.parent = parent;
-    UIManager.manageChildren(parent.tag, [], [], [child.tag], [index], []);
-  }
-  function insertBeforeImpl(parent, child, before) {
-    const index = parent.children.indexOf(before);
-    parent.children.splice(index, 0, child);
-    child.parent = parent;
-    UIManager.manageChildren(parent.tag, [], [], [child.tag], [index], []);
-  }
-  function removeChildImpl(parent, child) {
-    const index = parent.children.indexOf(child);
-    if (index < 0) return;
-    parent.children.splice(index, 1);
-    child.parent = null;
-    UIManager.manageChildren(parent.tag, [], [], [], [], [index]);
-  }
   var hostConfig = {
     isPrimaryRenderer: true,
     supportsMutation: true,
     supportsPersistence: false,
     supportsHydration: false,
     noTimeout: -1,
-    // react-reconciler 0.29 必须提供微任务调度，缺了会崩在 "ab is not a function"
     scheduleMicrotask: (cb) => {
       Promise.resolve().then(cb);
     },
     getRootHostContext: () => EMPTY_CONTEXT,
     getChildHostContext: () => EMPTY_CONTEXT,
     getPublicInstance: (instance) => instance,
-    /* ---------------- 建节点 ---------------- */
+    /* ---------------- 建节点：直接落到 C++ 的 ShadowNode ---------------- */
     createInstance(type, props) {
-      const tag = allocateTag();
-      const node = { tag, type, props, children: [], parent: null };
-      nodes.set(tag, node);
-      UIManager.createView(tag, type, currentRootTag, createPayload(props));
-      return node;
+      const tag = nextReactTag++;
+      const node = getFabricUIManager().createNode(tag, type, createPayload(props), null);
+      const instance = { tag, type, props, node, parent: null };
+      registerNode(instance);
+      return instance;
     },
     createTextInstance(text) {
-      const tag = allocateTag();
-      const node = { tag, type: "RCTText", props: { text: String(text) }, children: [], parent: null };
-      nodes.set(tag, node);
-      UIManager.createView(tag, "RCTText", currentRootTag, { text: String(text) });
-      return node;
+      const tag = nextReactTag++;
+      const props = { text: String(text) };
+      const node = getFabricUIManager().createNode(tag, "RCTText", props, null);
+      const instance = { tag, type: "RCTText", props, node, parent: null };
+      registerNode(instance);
+      return instance;
     },
     finalizeInitialChildren: () => false,
     shouldSetTextContent: () => false,
-    /* ---------------- 改结构 ---------------- */
-    appendInitialChild: appendChildImpl,
-    appendChild: appendChildImpl,
-    appendChildToContainer: appendChildImpl,
-    insertBefore: insertBeforeImpl,
-    insertInContainerBefore: insertBeforeImpl,
-    removeChild: removeChildImpl,
-    removeChildFromContainer: removeChildImpl,
+    /* ---------------- 改结构：也是直接改 C++ 的 ShadowNode ---------------- */
+    appendInitialChild(parentInstance, child) {
+      getFabricUIManager().appendChild(parentInstance.node, child.node);
+      child.parent = parentInstance;
+    },
+    appendChild(parentInstance, child) {
+      getFabricUIManager().appendChild(parentInstance.node, child.node);
+      child.parent = parentInstance;
+    },
+    insertBefore(parentInstance, child, beforeChild) {
+      getFabricUIManager().insertBefore(parentInstance.node, child.node, beforeChild.node);
+      child.parent = parentInstance;
+    },
+    removeChild(parentInstance, child) {
+      getFabricUIManager().removeChild(parentInstance.node, child.node);
+      child.parent = null;
+    },
+    /* ---------------- 容器（Surface） ---------------- */
+    appendChildToContainer(container, child) {
+      container.child = child;
+      child.parent = container;
+    },
+    insertInContainerBefore(container, child, beforeChild) {
+      container.child = child;
+      child.parent = container;
+    },
+    removeChildFromContainer(container, child) {
+      if (container.child === child) container.child = null;
+      child.parent = null;
+    },
+    clearContainer(container) {
+      container.child = null;
+    },
     /* ---------------- 改属性 ---------------- */
-    prepareUpdate(node, _type, oldProps, newProps) {
-      node.props = newProps;
+    prepareUpdate(_instance, _type, oldProps, newProps) {
       return diffPayload(oldProps, newProps);
     },
-    commitUpdate(node, updatePayload, _type, _oldProps, _newProps) {
-      if (updatePayload) UIManager.updateView(node.tag, node.type, updatePayload);
+    commitUpdate(instance, updatePayload, _type, _oldProps, newProps) {
+      instance.props = newProps;
+      if (!updatePayload) return;
+      instance.node = getFabricUIManager().cloneNodeWithNewProps(instance.node, updatePayload);
     },
-    commitTextUpdate(node, _oldText, newText) {
-      node.props = __spreadProps(__spreadValues({}, node.props), { text: newText });
-      UIManager.updateView(node.tag, node.type, { text: String(newText) });
+    commitTextUpdate(instance, _oldText, newText) {
+      instance.props = __spreadProps(__spreadValues({}, instance.props), { text: String(newText) });
+      instance.node = getFabricUIManager().cloneNodeWithNewProps(instance.node, {
+        text: String(newText)
+      });
     },
     /* ---------------- 提交 ---------------- */
     prepareForCommit: () => null,
-    // 一次 commit 的所有命令在这里整包过桥 —— 这就是"批量"发生的地方
-    resetAfterCommit: () => flushedQueue(),
-    clearContainer(container) {
-      const count = container.children.length;
-      if (count === 0) return;
-      container.children.length = 0;
-      UIManager.manageChildren(container.tag, [], [], [], [], [...Array(count).keys()]);
+    /**
+     * 一次 render 结束 —— 这就是 Fabric 的 commit 点。
+     * 对应 RN 里 ReactFabric 的 commitRoot：把根节点交给 C++，C++ 做 Yoga 布局 + diff + 挂载。
+     */
+    resetAfterCommit(container) {
+      if (container.child) {
+        getFabricUIManager().completeRoot(container.tag, container.child.node);
+      }
     },
-    detachDeletedInstance(node) {
-      nodes.delete(node.tag);
+    detachDeletedInstance(instance) {
+      unregisterNode(instance.tag);
     },
     hideInstance() {
     },
@@ -5710,16 +5697,13 @@
   };
   var reconciler = (0, import_react_reconciler.default)(hostConfig);
   function createRootContainer(rootTag) {
-    const container = { tag: rootTag, type: "RCTRootView", props: {}, children: [], parent: null };
-    nodes.set(rootTag, container);
-    return container;
+    return { tag: rootTag, type: "RCTSurfaceRoot", child: null, parent: null };
   }
   function render(element, container) {
-    currentRootTag = container.tag;
     const fiberRoot = reconciler.createContainer(
       container,
       0,
-      // LegacyRoot：同步渲染，和 RN 老架构一致
+      // LegacyRoot：同步渲染
       null,
       false,
       null,
@@ -5740,9 +5724,12 @@
 
   // packages/mini-rn/AppRegistry.js
   var registry2 = {};
+  function log(message) {
+    console.log("[mini-rn] " + message);
+  }
   function registerComponent(appKey, provider) {
     registry2[appKey] = provider;
-    log("[mini-rn] registered app: " + appKey);
+    log("registered app: " + appKey);
   }
   function runApplication(appKey, appParameters) {
     const provider = registry2[appKey];
@@ -5750,10 +5737,12 @@
       throw new Error("[mini-rn] \u6CA1\u6709\u6CE8\u518C\u540D\u4E3A " + appKey + " \u7684\u5E94\u7528");
     }
     const rootTag = appParameters && appParameters.rootTag || 1;
-    log("[mini-rn] runApplication " + appKey + " rootTag=" + rootTag);
+    log("runApplication " + appKey + " rootTag=" + rootTag);
     return render2(import_react.default.createElement(provider()), rootTag);
   }
-  var AppRegistry_default = { registerComponent, runApplication };
+  var AppRegistry = { registerComponent, runApplication };
+  globalThis.AppRegistry = AppRegistry;
+  var AppRegistry_default = AppRegistry;
 
   // packages/mini-rn/requireNativeComponent.js
   var import_react2 = __toESM(require_react(), 1);
@@ -5791,47 +5780,6 @@
     var _b = _a, { children } = _b, rest = __objRest(_b, ["children"]);
     return import_react3.default.createElement(TextNativeComponent, __spreadProps(__spreadValues({}, rest), { text: flattenText(children) }));
   }
-
-  // packages/mini-rn/RCTEventEmitter.js
-  function propNameForEvent(eventName) {
-    const base = eventName.startsWith("top") ? eventName.slice(3) : eventName;
-    return "on" + base.charAt(0).toUpperCase() + base.slice(1);
-  }
-  var RCTEventEmitter = {
-    receiveEvent(targetTag, eventName, params) {
-      const propName = propNameForEvent(eventName);
-      let node = getHostNode(targetTag);
-      while (node) {
-        const handler = node.props && node.props[propName];
-        if (typeof handler === "function") {
-          handler(__spreadProps(__spreadValues({}, params), {
-            type: eventName,
-            target: targetTag,
-            currentTarget: node.tag
-          }));
-          return;
-        }
-        node = node.parent;
-      }
-    }
-  };
-
-  // packages/mini-rn/index.js
-  var JS_MODULES = { AppRegistry: AppRegistry_default, RCTEventEmitter };
-  globalThis.__fbBatchedBridge = {
-    callFunctionReturnFlushedQueue(moduleName, methodName, argsJson) {
-      const module = JS_MODULES[moduleName];
-      if (!module) throw new Error("[mini-rn] \u672A\u77E5\u7684 JS \u6A21\u5757: " + moduleName);
-      const fn = module[methodName];
-      if (typeof fn !== "function") {
-        throw new Error("[mini-rn] \u6A21\u5757 " + moduleName + " \u6CA1\u6709\u65B9\u6CD5 " + methodName);
-      }
-      const args = argsJson ? JSON.parse(argsJson) : [];
-      const result = fn.apply(module, args);
-      flushedQueue();
-      return result;
-    }
-  };
 
   // app/index.js
   var import_jsx_runtime = __toESM(require_jsx_runtime());

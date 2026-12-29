@@ -14,8 +14,7 @@ android {
         versionCode 1
         versionName '1.0'
 
-        // 只打包真机/模拟器用到的 ABI，省得把 j2v8 的 100MB .so 全塞进包里
-        // （Yoga 的 .so 由 :yoga module 编译，同样只出 arm64-v8a）
+        // Fabric 版的 C++（QuickJS + Yoga）全部编进 :fabric 的 libfabricjni.so，只出 arm64-v8a
         ndk {
             abiFilters 'arm64-v8a'
         }
@@ -32,10 +31,9 @@ android {
 }
 
 dependencies {
-    // 官方 Yoga：Java 门面（com.facebook.yoga.*）+ libyoga.so 都由这个 module 提供
-    implementation project(':yoga')
-
-    // JS 引擎：V8 的 Java 绑定（纯 Java API，不需要自己写引擎 JNI）
-    // 注意 @aar：它的 POM 里 packaging 写错了，必须显式指定产物类型
-    implementation 'com.eclipsesource.j2v8:j2v8:6.2.0@aar'
+    // :fabric 一个 module 里装了三样东西：
+    //   QuickJS（JS 引擎，静态库）
+    //   Yoga（布局，静态库）
+    //   C++ 的 Fabric 渲染器（ShadowTree / Scheduler / MountingTransaction）+ Kotlin 的 MountingManager
+    implementation project(':fabric')
 }

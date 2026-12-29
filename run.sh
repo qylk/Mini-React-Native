@@ -13,7 +13,7 @@ PKG=com.minirn
 echo "==> 1/3 打包 JS bundle (esbuild)"
 node scripts/bundle.mjs
 
-echo "==> 2/3 编译 APK（Yoga 会用 NDK 现编）"
+echo "==> 2/3 编译 APK（QuickJS + Yoga + C++ 渲染层都由 NDK 现编）"
 (cd android && ./gradlew :app:assembleDebug -q)
 
 echo "==> 3/3 安装并启动"
@@ -22,5 +22,5 @@ $ADB shell am force-stop $PKG
 $ADB shell am start -n $PKG/.MainActivity >/dev/null
 
 echo ""
-echo "已启动。查看桥上发生了什么："
-echo "  $ADB logcat -c && $ADB logcat -s MiniRN"
+echo "已启动。查看 Fabric 日志（commit / transaction / frame）："
+echo "  $ADB logcat -c && $ADB logcat -s MiniRN.Fabric"

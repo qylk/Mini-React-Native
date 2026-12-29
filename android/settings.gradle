@@ -17,3 +17,4 @@ dependencyResolutionManagement {
 rootProject.name = 'MiniRN'
 include ':app'
 include ':yoga'
+include ':fabric'

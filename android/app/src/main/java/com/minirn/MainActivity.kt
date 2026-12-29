@@ -2,33 +2,40 @@ package com.minirn
 
 import android.app.Activity
 import android.os.Bundle
+import com.minirn.fabric.ReactHost
+import com.minirn.fabric.ReactSurfaceView
 
 /**
- * 宿主 Activity。对应 RN 的 ReactActivity：
- *   ReactActivity.onCreate -> ReactActivityDelegate -> ReactRootView + ReactInstanceManager
+ * 宿主 Activity。对应 RN 新架构里的 ReactActivity + ReactSurface：
  *
- * 这里把两步写明白：
- *   1. 建 ReactInstanceManager（它顺手建好了 ReactRootView 和整条 UI 链路）
- *   2. 把根视图挂到窗口上，然后启动 JS
+ *   ReactActivity.onCreate -> ReactActivityDelegate -> ReactSurface + ReactHost
+ *
+ * 这里把三步写明白：
+ *   1. 建 ReactSurfaceView（根视图，负责尺寸与触摸）
+ *   2. 把它交给 ReactHost（起 QuickJS、装 C++ 渲染器、装 MountingManager）
+ *   3. start() 里先跑 bundle，等拿到尺寸再 startSurface（调 AppRegistry.runApplication）
  */
 class MainActivity : Activity() {
 
-    private lateinit var reactInstanceManager: ReactInstanceManager
+    private lateinit var reactHost: ReactHost
+    private lateinit var surfaceView: ReactSurfaceView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        reactInstanceManager = ReactInstanceManager(this)
-        setContentView(reactInstanceManager.reactRootView)
+        surfaceView = ReactSurfaceView(this)
+        reactHost = ReactHost(this)
+        reactHost.attach(surfaceView)
+        setContentView(surfaceView)
 
-        reactInstanceManager.start(
+        reactHost.start(
             moduleName = "MiniRNApp",
             assetName = "index.android.bundle.js"
         )
     }
 
     override fun onDestroy() {
-        reactInstanceManager.onHostDestroy()
+        reactHost.onHostDestroy()
         super.onDestroy()
     }
 }

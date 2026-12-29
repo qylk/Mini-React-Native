@@ -5,14 +5,15 @@
  * 屏幕上的 Android View 的"这条链路上：
  *
  *   <View> / <Text>
- *     -> React Reconciler 建出 host 节点
- *     -> UIManager.createView / updateView / manageChildren
- *     -> Bridge（一次 commit 一批）
- *     -> Native: 影子树 + Yoga 算 frame + 操作真实 Android View
+ *     -> React Reconciler（Fabric HostConfig）建出 ShadowNode
+ *     -> nativeFabricUIManager.createNode / appendChild（JSI，同步进 C++）
+ *     -> completeRoot：C++ 用 Yoga 算 frame、diff 出 mutation
+ *     -> MountingManager 在主线程改真实 Android View
  *
  * 点击这条链路是反着走的：
- *   手指 -> ReactRootView.dispatchTouchEvent -> JSTouchDispatcher -> RCTEventEmitter.receiveEvent
- *        -> JS 冒泡找到 Text 上的 onTouchEnd -> setState -> 一次新的 commit -> updateView
+ *   手指 -> ReactSurfaceView.dispatchTouchEvent -> MountingManager 命中 tag
+ *        -> Scheduler::dispatchEvent -> __fabricDispatchEvent
+ *        -> JS 冒泡找到 Text 上的 onTouchEnd -> setState -> 一次新的 commit
  */
 import React, { useState } from 'react';
 import { AppRegistry, View, Text } from 'mini-rn';

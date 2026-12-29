@@ -1,24 +1,25 @@
 /**
  * AppRegistry.js —— 对应 RN 的 Libraries/ReactNative/AppRegistry.js
  *
- * RN 的启动流程：
- *   1. bundle 求值 -> AppRegistry.registerComponent(appKey, () => App)
- *   2. Native 通过桥调用 AppRegistry.runApplication(appKey, { rootTag })
- *   3. runApplication 用 rootTag 建 Fiber 根，渲染 <App />
- *
- * 第 2 步在 RN 里是 Native 侧的 ReactRootView 发起的：
- *   catalystInstance.callFunction("AppRegistry", "runApplication", args)
- * 我们也一样（见 CatalystInstanceImpl.callFunction + ReactInstanceManager）。
+ * 启动流程（新架构）：
+ *   1. bundle 求值 -> registerComponent(appKey, () => App)
+ *   2. Native（ReactHost）建好 Surface 后，直接在 JS 里执行
+ *      AppRegistry.runApplication(appKey, { rootTag })
+ *   3. runApplication 建 Fiber 根 -> 渲染 <App /> -> HostConfig 一路调 nativeFabricUIManager
+ *      -> commit 结束调 completeRoot，C++ 才布局 + 挂载
  */
 import React from 'react';
 import { render } from './ReactNative';
-import { log } from './MessageQueue';
 
 const registry = {};
 
+function log(message) {
+  console.log('[mini-rn] ' + message);
+}
+
 export function registerComponent(appKey, provider) {
   registry[appKey] = provider;
-  log('[mini-rn] registered app: ' + appKey);
+  log('registered app: ' + appKey);
 }
 
 export function runApplication(appKey, appParameters) {
@@ -27,8 +28,13 @@ export function runApplication(appKey, appParameters) {
     throw new Error('[mini-rn] 没有注册名为 ' + appKey + ' 的应用');
   }
   const rootTag = (appParameters && appParameters.rootTag) || 1;
-  log('[mini-rn] runApplication ' + appKey + ' rootTag=' + rootTag);
+  log('runApplication ' + appKey + ' rootTag=' + rootTag);
   return render(React.createElement(provider()), rootTag);
 }
 
-export default { registerComponent, runApplication };
+const AppRegistry = { registerComponent, runApplication };
+
+// Native 侧是用一段脚本调 AppRegistry.runApplication 的，所以要挂到 global 上
+globalThis.AppRegistry = AppRegistry;
+
+export default AppRegistry;
