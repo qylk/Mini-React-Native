@@ -1,486 +1,360 @@
-# MiniRN —— 从零实现的 React Native 简化框架（Fabric / 新架构版）
+# MiniRN 的 JSBundle 拆包：让业务代码可以单独下发
 
-**一句话**：除了布局引擎 Yoga 用官方源码，其余全部重新实现 —— 类名、方法名、调用链都对着 React Native 官方源码（0.73.x 的 **Fabric / 新架构**）对齐，代码是自己写的。跑在 Android 上，JS 引擎用 QuickJS。
+> **先说定位**：这个项目**只是为了了解 JSBundle 拆包的原理和做法** —— 为什么能拆、按什么规则切、
+> 两个包怎么在运行时接上。它是一个动手实验用的最小工程，**不是可用的框架**，也没打算对齐 React Native
+> 的完整能力：渲染部分被压到刚够跑起来的程度（一个色块 + 一行文字），热更新的整条链路也没做。
+> 所以下面的代码、体积数字和坑，都只服务"讲清拆包"这一个目的。
+>
+> **也不代表这套拆包方案已经完善**：它只证明"能拆、能各自独立构建、两个包能跑通"。真要上生产，至少还缺这几块：
+>
+> - **基础包没有版本号，也没有契约校验**。业务包默认基础包的模块集合与 id 不变；一旦 `mini-rn` 的 import
+>   关系变了、或者 react 升级了，旧业务包可能 `require` 到基础包里已不存在的 id，目前只会在运行时抛
+>   "模块未注册"，没有构建期或启动期的检查。id 用路径还带来一个副作用：重命名文件就等于换 id。
+> - **没有下发通道**：下载、完整性校验（hash / 签名）、失败回滚、灰度，全都没有，宿主仍从 assets 读文件。
 
-![效果](docs/screenshot.png)
+这个仓库是一个从零实现的 React Native 简化版（Fabric / 新架构），本文只讲它里面的一件事：
+**把 JS 拆成「基础包 + 业务包」** —— 基础包随 APK 下发一次就冻结，业务包可以单独打、单独更新。
 
-## 这个项目是干什么的
+拆包的动机是热更新；热更新对打包提出三条硬要求，本文按这三条顺序讲原理，配的是仓库里真实跑着的代码：
 
-React Native 的机制在真实工程里很难看清：一次点击要跨 JS 线程、UI 线程、JNI、C++ 四层，`ReactAndroid` 加上 `Libraries/` 是几十万行。这个项目把它的**主干抽出来，用三种语言重写了一遍**，目标是四个"能"：
-
-- **能编译、能运行**：在 Android 模拟器/真机上产出真实画面，不是伪代码、不是架构 PPT；
-- **能逐行对照**：文件名、类名、方法签名、调用顺序都对齐官方的 Fabric 实现。看到源码里的 `UIManagerBinding.cpp`，就能在这里找到 `FabricUIManagerBinding.cpp`；看到 `Differentiator.cpp`，这里也有一个同名的；
-- **能一口气读完**：约 **580 行 JS + 900 行 Kotlin + 2300 行 C++**（不含 QuickJS 与 Yoga 第三方源码），注释里逐处标注"对应 RN 的哪个类"；
-- **主干不变形，缺口写明**：JSI 直连、不可变 ShadowNode、C++ 影子树、Yoga 布局、Differentiator、MountingTransaction 都在；但官方的 childSet、结构化 JNI、事件优先级、可中断渲染都没有做。第 4 节把"官方 Fabric 的能力"和"本项目实际实现到哪"分开列，别拿本项目的现状去推 Fabric 的优点。
-
-它跑起来只做一件事：**满屏一个色块，中间一行文字，点文字随机换背景色**。功能刻意压到最小，但这一下点击要穿过整条链路——触摸命中 → C++ 事件分发 → JS `onTouchEnd` → `setState` → 新的 ShadowNode → C++ 布局 + diff → 主线程换色——正好把框架主干全部走一遍。
-
-屏幕上那个色块和 `Hello MiniRN`，全程由这段 JS 驱动：
-
-```jsx
-function App() {
-  const [backgroundColor, setBackgroundColor] = useState('#3B6BFF');
-
-  return (
-    <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor }}>
-      <Text
-        style={{ color: '#FFFFFF', fontSize: 24, fontWeight: '700' }}
-        onTouchEnd={() => setBackgroundColor(randomColor())}
-      >
-        Hello MiniRN
-      </Text>
-    </View>
-  );
-}
-```
-
-### 能用来做什么
-
-1. **学习 RN 新架构**：把"JSI、ShadowNode、ShadowTree、Yoga、Differentiator、MountingManager"六件事放在一个能在半小时内读完的代码库里。
-2. **当实验台**：想验证"Fabric 的 childSet 不实现会怎样""把 Hermes 换成 QuickJS 行不行""不同 diff 策略的代价"这类假设，改几十行就能跑起来看结果。
-3. **当讲解提纲**：下面第 2 节的"本项目 ↔ RN 官方"对照表，可以直接拿去讲一次技术分享。
-
-### 不是什么
-
-- **不是可用的框架**，不要拿去做产品：只有 `RCTView` / `RCTText` 两个组件，没有 responder 系统、没有动画、没有导航、没有状态更新（`updateState`），样式只实现了常用子集。
-- **不是 RN 的精简版源码**：代码 100% 重新写，只对齐公开的类名与调用形状；没有复制任何 RN 的 Java/JS 实现。
-- **不是完整的 Fabric**：持久化模式（childSet）、结构化 JNI、事件优先级、可中断渲染都做了简化，逐项状态见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 第 6、7 节。
-
-### 三个可以亲眼验证的点
-
-1. **布局是 Yoga 在 C++ 里算的**：logcat 里 `#2 frame=(354,1100,372x74)`，而 `354 = (1080-372)/2`，正是 `alignItems: 'center'` 的解。
-2. **JS 到 C++ 没有 JSON**：`createNode` / `appendChild` / `completeRoot` 都是 JSI 同步调用；只有 C++ → Java 这一跳用 JSON 传 mutation。
-3. **一次 commit 只发必要的 mutation**：点击后 transaction 里只有 `{"op":"props","tag":3,"props":{"alignItems":"center","backgroundColor":"#3fdd3c","flex":1,"justifyContent":"center"}}`，整棵树重算过，但只有背景色变了。
-
-## 30 秒跑起来
-
-前置：JDK 17+、Android SDK（platform 34 / **NDK 27** / cmake 3.22）、已启动的模拟器或真机、Node 18+。
-
-```bash
-npm install
-bash run.sh          # 打包 JS → 编译 APK → 安装 → 启动
-npm run logs         # 另开一个终端看日志
-```
-
-改完 JS 必须重新打包（bundle 是 assets 里的静态文件）：`npm run js && bash run.sh`。
-
-## 目录结构
-
-```
-packages/mini-rn/                 JS 侧（≈ RN 的 Libraries/）
-  ReactFabric.js                  渲染器 = react-reconciler + Fabric HostConfig
-  ReactNative.js                  shim：render(element, rootTag)
-  AppRegistry.js                  注册/启动应用
-  ReactNativePrivateInterface.js  getFabricUIManager()：拿 C++ 注入的 JSI 对象
-  ReactFabricEventEmitter.js      __fabricDispatchEvent：事件进 JS 的唯一入口
-  StyleSheet.js / components/     View、Text、样式拍平
-app/index.js                      demo：一个色块 + 一行文字
-scripts/bundle.mjs                esbuild 打包 → android/app/src/main/assets/
-
-android/app/                      宿主 App（MainActivity，对应 ReactActivity）
-android/fabric/                   新架构的核心 module
-  src/main/cpp/
-    jsi/                          迷你 JSI（只包 QuickJS）
-    react/fabric/                 FabricJni.cpp、FabricUIManagerBinding.cpp
-    react/renderer/core/          Props、ShadowNode、ComponentDescriptor、ShadowTree
-    react/renderer/mounting/      Differentiator、MountingTransaction、MountingManagerBridge
-    react/renderer/components/text/  TextMeasurement（JNI 回 Java 量文字）
-    react/renderer/scheduler/     Scheduler（startSurface / completeRoot / dispatchEvent）
-    third_party/quickjs/          quickjs-ng v0.10.1 源码
-  src/main/java/com/minirn/
-    fabric/                       ReactHost、ReactSurfaceView、MountingManager、FabricJni
-    uimanager/                    ViewManager、ReactStylesDiffMap、PixelUtil
-    views/                        ReactViewGroup、ReactTextView 及其 Manager
-android/yoga/                     官方 Yoga 源码（Fabric 里以静态库方式编进来）
-docs/ARCHITECTURE.md              原理解析（启动时序、一个 commit 的全过程、坑）
-```
-
-## 读完顺序
-
-| 顺序 | 文件 | 看什么 |
+| 要求 | 为什么 | 在哪实现 |
 |---|---|---|
-| ① | `packages/mini-rn/ReactFabric.js` | React 怎么被接到平台：HostConfig 的六个钩子 |
-| ② | `react/fabric/FabricUIManagerBinding.cpp` | JS 调 C++ 的边界：`createNode` / `appendChild` / `completeRoot` |
-| ③ | `react/renderer/core/ShadowNode.h` | 不可变节点，Fabric 的地基 |
-| ④ | `react/renderer/core/ShadowTree.cpp` | 一次 commit：建 Yoga 树 → 布局 → diff |
-| ⑤ | `react/renderer/mounting/Differentiator.cpp` | 旧树 vs 新树 → mutation 列表 |
-| ⑥ | `fabric/MountingManager.kt` | mutation 怎么变成真实 View 的操作 |
-| ⑦ | `fabric/ReactSurfaceView.kt` | 尺寸与触摸怎么进来 |
+| 模块 id 跨构建稳定 | 否则"上周的基础包 + 今天的业务包"对不上 | 用相对项目根的**路径**当 id（第 4 节） |
+| 两个包能互相找到模块 | 业务包里的 `require("react")` 得命中基础包 | `define` / `metroRequire` + `globalThis`（第 2、7 节） |
+| 业务包不许重复带基础包代码 | 否则体积又回去了，还会存在两份 React | 同一张白名单当场算闭包、差集排除（第 6 节） |
 
-想先建立整体印象，直接读 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；想先看 JS 侧结果，`npm run preview` 不用模拟器就能跑一遍渲染。
+## 1. 为什么要拆
 
-## 1. 一次 commit 的完整旅程
+拆包之前是一个 iife 单包：`app/index.js` 用到的所有东西（React、react-reconciler、scheduler、mini-rn、
+业务代码）被 esbuild 打成一个 `index.android.bundle.js`，放进 APK 的 assets。
 
-```
-JS 线程 (mqt_js)                                      UI 线程 (main)
-────────────────────────────────────────────          ────────────────────────────────────────
-<App/>  React 调和（react-reconciler）
-   │ HostConfig 钩子
-   ▼
-ReactFabric.createInstance("RCTView", props)
-   │ nextReactTag++ → 3
-   ▼
-nativeFabricUIManager.createNode(3, "RCTView", props, null)      ← JSI，同步
-   │  C++：ComponentDescriptor.createShadowNode + 登记 tag → 节点
-   ▼
-appendChild(父节点, 子节点) ×N                                   ← 每次都是改 C++ 的 ShadowNode
-   ▼
-resetAfterCommit(container)
-   ▼
-nativeFabricUIManager.completeRoot(1, rootNode)
-   │
-   ▼  Scheduler::completeRoot（仍在 JS 线程）
-expandWithRegistry(root)          按 tag 拼出最新树
-ShadowTree::commit                Yoga 布局 → collectFrames → Differentiator
-MountingManagerBridge            ──── JNI（JSON）────►  MountingManager.enqueueMountingTransaction
-                                                          │ post 到主线程
-                                                          ▼
-                                                       applyTransaction：
-                                                       create / insert / props / layout / delete
-                                                          ▼
-                                                       真实 Android View 变化（换色完成）
-```
+问题很直接：
 
-反向（点击）：
+- **改一行业务代码，就得重新发版、重新装 APK**。bundle 是 assets 里的静态文件，APK 不更新它就不会变。
+- **要热更新也只能整包下发**。而包里九成以上的字节是 react / react-reconciler / scheduler / mini-rn
+  （195.1 KB / 210.1 KB）—— 这些代码在业务迭代期间几乎不动，每次都跟着下载一遍是纯浪费。
+- **热更新后的首次加载要等下载**。业务包是发版后现下载的，包越大，用户第一次打开等到画面的时间越长：
+  下载、读出、交给 QuickJS 解析、执行，这四步都跟字节数成正比。拆开之后，那 195 KB 的 React 运行时
+  是随 APK 装在本地、启动时直接读 assets，**不进热更新的下载链路**；真正要下发的只有业务包（3.6 KB，
+  minify 后 1.6 KB），下载量和解析量都降了一个量级。
 
-```
-手指 → ReactSurfaceView.dispatchTouchEvent
-     → MountingManager.findTargetTagForTouch(x, y)         命中 tag
-     → FabricJni.nativeDispatchEvent(tag, "topTouchEnd", x, y)
-     → Scheduler::dispatchEvent → global.__fabricDispatchEvent
-     → JS 冒泡找到 onTouchEnd → setState → 新的一次 commit（回到上面）
-```
+| | 单包（拆包前实测） | 拆成两个包 |
+|---|---|---|
+| 体积 | 210.1 KB / 19 个模块 | 基础包 195.1 KB / 18 个模块 + 业务包 3.6 KB / 1 个模块 |
+| `--minify` | — | 119.1 KB + 1.6 KB |
+| 热更新要下载的量 | 210.1 KB | 3.6 KB（约 1/58；minify 后 1.6 KB） |
+| 业务改一行 | 重打整包（210 KB） | 只重打业务包（3.6 KB） |
+| 更新范围 | 全部 | 只有业务代码 |
+| 谁随 APK 走 | 全部 | 只有基础包 |
 
-注意这一跳是在**主线程**上直接进 QuickJS 的（`Scheduler::dispatchEvent` 里没有 post、没有 `EventQueue`），与官方"投到 JS 线程再执行"不同，见 4.6。
+注意这不是"白赚"：基础包在启动时照样要执行一次（只是从本地 assets 读，两次 `evaluateJavaScript`），
+拆包不会减少冷启动的总工作量；省掉的是**热更新那一次**的下载、读取与解析。
 
-## 2. 本项目 ↔ RN 官方对照
+所以目标是：**基础包跟着 APK 冻结，业务包是一个可以独立替换的小文件。**
+（宿主目前仍是从 assets 读这两个文件，下发通道见第 7 节；本文讲的是打包侧的原理。）
 
-| 本项目 | 官方 RN 0.73 Fabric | 说明 |
-| --- | --- | --- |
-| `jsi/jsi.h` | `ReactCommon/jsi` | 只包 QuickJS 的一小部分能力 |
-| `FabricUIManagerBinding.cpp` | `react/renderer/uimanager/UIManagerBinding.cpp` | 把方法挂到 global，官方是 HostObject + 属性陷阱 |
-| `Scheduler.cpp` | `react/renderer/scheduler/Scheduler.cpp` | 少了任务队列与 `RuntimeScheduler`：更新恒在 JS 线程同步跑完；事件从主线程直调 |
-| `ShadowTree.cpp` | `react/renderer/core/ShadowTree.cpp` | 布局 + 提交；官方还要接 commit hook、状态、多 Surface |
-| `Differentiator.cpp` | `react/renderer/mounting/Differentiator.cpp` | 官方上千行，这里 150 行 |
-| `MountingTransaction.h` | 同名 | 官方是结构化对象，这里序列化成 JSON 给 Java |
-| `MountingManager.kt` | `fabric/mounting/MountingManager.java` | 官方还分 SurfaceMountingManager |
-| `ReactSurfaceView.kt` | `ReactSurfaceView` | 尺寸 + 触摸 |
-| `ReactFabric.js` | `ReactFabric-prod.js` | 官方是编译产物，这里是源码 |
-| QuickJS | Hermes | 引擎可替换件 |
+## 2. 拆包为什么可能：模块靠 id 互相找，而不是靠"在同一份代码里"
 
-## 3. 刻意的简化（都写在代码注释里）
+单包之所以拆不开，是因为 iife 里模块之间是**闭包**关系：A 引用 B，靠的是"B 的函数就声明在我外层作用域里"，
+不是在表里查 id。谁也不能单独搬走。
 
-1. **持久化模式 → 原地改节点**：官方 `appendChild` 返回 childSet、节点不可变共享；这里"原地改"再靠 `tag → 最新节点` 表在提交时重接树。
-2. **`completeRoot` 传根节点**，不是 childSet。
-3. **C++ → Java 仍是 JSON**（官方是结构化 JNI）；但 **JS → C++ 已经是 JSI，没有 JSON**。
-4. **事件简化**：只做 `topTouchStart/End/Cancel`，没有坐标变换、pointer events、事件优先级与合并。
-5. **没有 `updateState`**：`useState` 走 props diff，不走 Fabric 的 state 通道。
-6. **文本单一样式**：`<Text>` 的子节点在 JS 侧拍平成 `text` 属性，没有 attributed string。
-7. **根是 `LegacyRoot`**：`createContainer(container, 0, ...)`，所有更新恒为 `SyncLane`、走 `workLoopSync`，因此没有时间切片、没有抢占、没有可中断；也没有接 `RuntimeScheduler`。要开并发，得先把 HostConfig 改成 childSet 模型（只记录、不落树），否则半成品树无法丢弃。
-8. **事件在 UI 线程直接进 QuickJS**：官方 Paper 用 `jsHandler.post` 投递，官方 Fabric 用 `EventQueue` + `EventBeat` 投递，两代都跨线程；这里为了省事直接在主线程 `runtime_->call`，属于偏离官方线程模型的写法（`ReactHost.kt:55` 未 post）。
-9. **JS 侧仍留 host 副本**：`instance = { tag, type, props, node, parent }`，`props/parent` 只用于事件冒泡；官方 Fabric 把 fiber 句柄交给 C++，事件在 fiber 树上找。
-10. **没有 JS 侧的 `measure` / `measureLayout`**：官方用它给 `Pressability` 算按压区、给业务算浮层坐标；本项目没有 press 状态机，也不做浮层定位，所以没实现（详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 5.2）。
-
-## 4. Paper vs Fabric：官方怎么做，本项目做到哪一步
-
-这一节最容易写歪：拿本项目的**现状**去比 Paper，会得出"Fabric 更快"的结论，但那些好处大多属于**官方 Fabric**，本项目并没有实现。所以先分清三层：
-
-1. **官方 Paper**：JS 侧攒命令 + JSON 过桥，影子树在 Java/Kotlin，Yoga 走 Java 门面 + JNI。
-2. **官方 Fabric**：影子树搬进 C++ 且不可变、JS 用 JSI 直连、commit 时才算出 mutation；在这之上还有 childSet 持久化、事件优先级、可中断渲染。
-3. **本项目**：只实现了第 2 条的**主干**（ShadowNode / ShadowTree / Yoga / Differentiator / MountingTransaction / JSI 绑定），其余按"能跑通就够"的标准简化掉了。
-
-| 维度 | 官方 Paper | 官方 Fabric | 本项目当前 |
-| --- | --- | --- | --- |
-| JS → Native | `MessageQueue` 攒批 + `JSON.stringify` | JSI 同步函数调用，无序列化 | ✅ 已实现 |
-| 影子树 | Java `ReactShadowNodeImpl`，可变 | C++ `ShadowNode`，不可变 | ✅ 已实现 |
-| 布局 | Java `YogaNode` 门面 + 每属性一次 JNI | Yoga C++ 静态库 | ✅ 已实现 |
-| JS 侧状态 | host 实例带 `props/children/parent` 副本 | 只留节点指针，事件走 fiber 树 | ⚠️ 仍保留 `props/parent` 副本（只为事件冒泡） |
-| 更新计算 | JS 算出 `manageChildren` 指令 | C++ `Differentiator` 比对新旧树 | ✅ 已实现（5 趟扫） |
-| 结构提交 | 下标 + tag 列表 | childSet 持久化，`completeRoot(surfaceId, childSet)` | ❌ 简化成"原地改节点 + `tag → 最新节点`表" |
-| 下发到 Java | `UIOperation` 队列 | 结构化 JNI 直调 `MountingManager` | ❌ 仍是 JSON 字符串 |
-| 事件 | 桥调用 + FIFO 批队列 | `EventQueue` + `EventBeat` 投到 JS 线程，带优先级、可同步 flush | ❌ UI 线程直调 QuickJS，无线程切换、无优先级 |
-| 渲染可中断 | 不支持 | 具备（lane + 时间切片） | ❌ `LegacyRoot`，恒 `SyncLane` |
-| JS 引擎 | V8（j2v8）/ Hermes | Hermes | QuickJS（可替换件，不改变架构） |
-
-下面每个小节都是三段式：**官方 Paper 怎么做 → 官方 Fabric 怎么做 → 本项目现在在哪**。
-
-### 4.1 同一次更新的旅程
-
-官方 Paper（7~8 次转换，每一跳都是可观测延迟）：
-
-```
-setState
-  → reconciler 跑完，HostConfig 钩子把变化翻成 UIManager.createView / updateView / manageChildren
-  → UIManager.js 把调用塞进 MessageQueue
-  → resetAfterCommit: JSON.stringify 整批（字符串）
-  → 桥: 跨线程投递
-  → Native: JSON.parse 后分发到 UIManagerModule
-  → Java 影子树 ReactShadowNodeImpl 就地改 + 重新算 Yoga
-  → dispatchViewUpdates: 生成 UIOperation 队列，在 UI 线程逐条 execute
-  → 真实 View 变化
-```
-
-官方 Fabric（3 段）：
-
-```
-setState
-  → reconciler 跑完，HostConfig 钩子直接调 nativeFabricUIManager.createNode / cloneNodeWithNewProps / appendChild
-  → completeRoot: C++ 里 Yoga 布局 + Differentiator 算 mutation
-  → MountingManager: 结构化 JNI，逐条 mutation 直接落到 View
-```
-
-**本项目**：前两段与官方一致（JSI 直调、C++ 里算 mutation）；最后一段**不是**结构化的——C++ 把 mutation 序列化成 JSON 字符串，Kotlin 再 `JSONObject` 解析后逐条应用。所以"省掉的全部开销"在本项目里只省掉了一半。
-
-### 4.2 JS → Native：攒批 JSON vs 同步调用
-
-官方 Paper 的出口只有一条（`packages/mini-rn/MessageQueue.js`，`main` 分支）：
+拆包的前提是把模块变成"可搬运的东西"：一张**注册表** + 一串 **id**。产物形态是这样（真实格式，简化了内容）：
 
 ```js
-export function enqueueNativeCall(module, method, args) {
-  queue.push([module, method, args]);          // 只登记，不执行
-}
+define(function (module, exports, require) {          // 登记一个模块，不执行
+  var import_mini_rn = require("packages/mini-rn/index.js");
+  // ...
+}, "app/index.js", ["packages/mini-rn/index.js"]);
 
-export function flushedQueue() {
-  if (queue.length === 0) return;
-  const calls = queue;
-  queue = [];
-  nativeFlushQueueImmediate(JSON.stringify({ batchId: ++batchId, calls }));   // 字符串过桥
-}
+metroRequire("app/index.js");                          // 按 id 取，第一次取时才执行
 ```
 
-官方 Fabric 的 HostConfig 钩子直接就是 C++ 调用（本项目 `packages/mini-rn/ReactFabric.js` 与官方形状一致）：
+三样东西，缺一不可：
+
+| 名字 | 作用 |
+|---|---|
+| `define(factory, moduleId, dependencyMap)` | 把工厂函数存进表里，**只登记不执行** |
+| `metroRequire(moduleId)` | 按 id 查表，首次访问才执行工厂（懒执行 + 缓存） |
+| `moduleId` | 模块的唯一标识，本项目用**相对项目根的路径** |
+
+运行时就是二十行（`scripts/lib/module-pack.mjs` 里的 `MODULE_RUNTIME`）：
 
 ```js
-createInstance(type, props) {
-  const tag = nextReactTag++;
-  const node = getFabricUIManager().createNode(tag, type, createPayload(props), null);
-  const instance = { tag, type, props, node, parent: null };   // node 是 C++ 节点的 JS 包装
-  registerNode(instance);
-  return instance;
+var __modules = {};
+function define(factory, moduleId, dependencyMap) {
+  if (__modules[moduleId] != null) return;
+  __modules[moduleId] = { factory: factory, dependencyMap: dependencyMap, isInitialized: false, publicModule: { exports: {} } };
+}
+function metroRequire(moduleId) {
+  var module = __modules[moduleId];
+  if (module == null) throw new Error('模块未注册: "' + moduleId + '" —— 它应该在被先加载的 bundle 里');
+  if (module.isInitialized) return module.publicModule.exports;
+  module.isInitialized = true;
+  module.factory(module.publicModule, module.publicModule.exports, metroRequire);
+  return module.publicModule.exports;
+}
+// 注册表挂在全局上：后加载的包靠这两个名字找到同一张模块表
+globalThis.define = define;
+globalThis.metroRequire = metroRequire;
+```
+
+只要两个包**共用同一套 id 和同一张表**，一个模块住在哪个包里就无所谓了 —— 这就是拆包成立的全部理由。
+
+## 3. 模块体是怎么来的：ESM/JSX → CJS
+
+我们的源码是 ESM + JSX：
+
+```js
+import React, { useState } from 'react';
+import { AppRegistry, View, Text } from 'mini-rn';
+```
+
+`define` 的工厂签名是 `function (module, exports, require)`，这是 CommonJS 的模块包装形状，
+所以先得把每个模块翻译成 CJS。做法是**把每个模块都当成一个 entry**，把它 import 的**一切**标成 `external`，
+并且把 external 的 path 直接写成目标模块的 id（`scripts/lib/module-pack.mjs`）：
+
+```js
+build.onResolve({ filter: /.*/ }, (args) => {
+  if (args.kind === 'entry-point') return null;
+  const id = resolveToKnownModule(path.resolve(root, args.importer), args.path);
+  if (!id) return { errors: [{ text: `解析不到模块 "${args.path}"（来自 ${args.importer}）` }] };
+  return { path: id, external: true };      // ← path 就是 moduleId
+});
+```
+
+于是 esbuild 只负责语法转换（ESM→CJS、JSX、`process.env.NODE_ENV` 折叠），产物里的 `require` 自动带上了 id。
+`app/index.js` 打出来是这样（`index.android.bundle.js` 里的真实片段）：
+
+```js
+define(function (module, exports, require) {// 这里require其实就是metroRequire
+    var import_jsx_runtime = require("node_modules/react/jsx-runtime.js");
+    var import_react = __toESM(require("node_modules/react/index.js"));
+    var import_mini_rn = require("packages/mini-rn/index.js");
+    
+    function App() {
+      const [backgroundColor, setBackgroundColor] = (0, import_react.useState)("#3B6BFF");
+      return (0, import_jsx_runtime.jsx)(import_mini_rn.View, { ... });
+    }
+}, "app/index.js", ["node_modules/react/jsx-runtime.js", "node_modules/react/index.js", "packages/mini-rn/index.js"]);
+metroRequire("app/index.js");
+```
+
+注意 `require("node_modules/react/index.js")` 这一句：**依赖从哪来，从编译期的静态关系变成了运行期的查表**。
+只有这个形态成立，才有"这个模块可以住在另一个包里"的可能。
+
+## 4. 切分线（一）：id 必须跨构建稳定 —— 所以用路径，不用序号
+
+Metro 默认的 moduleId 是连续自增的 `0, 1, 2...`。单包没问题，拆包是灾难：
+
+- 业务包在基础包**之后**单独构建，两边的计数器互不相干；
+- 更致命的是**不稳定**：任何一个模块增删，后面所有 id 平移。于是"上周发出去的基础包"和
+  "今天构建的业务包"里的 `require(13)` 指向的根本不是同一个东西。
+
+所以两个包统一用**相对项目根的路径**当 id：
+
+```
+node_modules/react/index.js
+node_modules/react-reconciler/cjs/react-reconciler.production.min.js
+packages/mini-rn/StyleSheet.js
+app/index.js
+```
+
+路径不变 → id 不变 → 基础包和业务包可以各自独立发版本。代价是 id 变长（整包体积里占几个百分点），
+换来的是版本解耦。
+
+## 5. 切分线（二）：怎么决定"哪些模块归基础包"
+
+判据只有一处：`scripts/lib/module-pack.mjs` 里的白名单 + `collectClosure()`。
+
+```js
+export const BASE_ENTRIES = [
+  'react',
+  'react/jsx-runtime',
+  'mini-rn',          // 框架本体，会带出 react-reconciler / scheduler
+];
+```
+
+白名单是**入口**，不是清单：从这几个入口出发，esbuild 自己算闭包，闭包里有什么，基础包里就有什么。
+实测 18 个模块：
+
+| 包 | 模块数 | 怎么进来的 |
+|---|---|---|
+| react | 4 | 白名单入口本身（`react` + `react/jsx-runtime`） |
+| react-reconciler | 2 | `mini-rn/ReactFabric.js` 里 `import ReactReconciler from 'react-reconciler'` |
+| scheduler | 2 | `react-reconciler` 的产物里 `require("scheduler")` |
+| mini-rn | 10 | 白名单入口本身 |
+
+`collectClosure()` 做三件事：扫图 → 逐模块转 CJS → 从入口按产物里**真实出现的 `require`** 走一遍
+（以最终产物为准，而不是以"解析到了哪些文件"为准）：
+
+```js
+export async function collectClosure(entryPaths, { outdir, minify = false, pluginName }) {
+  const allModules = await scanModuleGraph(entryPaths, `${outdir}-graph`);
+  const codeById = await convertModulesToCjs(allModules, { outdir, minify, pluginName });
+
+  const entryIds = entryPaths.map((p) => moduleIdOf(fs.realpathSync(p)));
+  const live = new Set();
+  const queue = [...entryIds];
+  while (queue.length) {
+    const id = queue.shift();
+    if (live.has(id)) continue;
+    const code = codeById.get(id);
+    if (code == null) throw new Error(`模块 ${id} 被引用了，但没打进图里`);
+    live.add(id);
+    for (const dep of requireIdsOf(code)) if (!live.has(dep)) queue.push(dep);
+  }
+  return { entryIds, modules: [...live].sort(), codeById };
 }
 ```
 
-C++ 侧对应（`react/fabric/FabricUIManagerBinding.cpp`）：
+**为什么不用"含 `node_modules/` 就进基础包"**：业务自己引的三方库（图表、日期、埋点）同样住在
+`node_modules` 里，它们跟着业务迭代。塞进基础包，基础包就会随业务一起长胖，"基础包冻结"这件事也就没意义了。
+**新增一个要全公司共享的库，才往 `BASE_ENTRIES` 里加一行。**
 
-```cpp
-// createNode(tag, viewName, props, instanceHandle)
-const int tag = static_cast<int>(args.at(0).asNumber());
-const std::string viewName = args.at(1).asString();
-Props props = propsFromJsValue(runtime, args.at(2), nullptr);
-auto node = scheduler.createNode(tag, viewName, std::move(props));
-return valueFromNode(runtime, std::move(node));      // 包成 host object 交回 JS
+基础包还有一条自检：包内每个 `require` 的目标都必须能在包内找到（否则它单独执行就会"模块未注册"）。
+
+## 6. 切分线（三）：业务包怎么排除基础包 —— 同一张白名单，不读基础包的产物
+
+业务包的构建逻辑（`scripts/bundle.mjs`）第一步，就是拿**同一张白名单**把基础包的集合再算一遍：
+
+```js
+const { modules: baseModuleList } = await collectClosure(resolveEntries(BASE_ENTRIES), {
+  outdir: 'build/base-closure',
+  pluginName: 'mini-rn-base-closure',
+});
+const baseModules = new Set(baseModuleList);      // 这些，业务包一个都不要
 ```
 
-差别不只是"快"：Paper 交回给 JS 的是 **tag（数字）**，JS 只能拿 tag 去猜 native 的现状；Fabric 交回的是 **C++ 节点的引用**，JS 下次可以把它直接传回来改。
+然后从 `app/index.js` 走一遍，**碰到基础包的模块就停** —— 它的依赖由基础包自己保证，业务包不用管：
 
-**本项目**：这一跳 ✅ 已实现，`createNode / cloneNodeWithNewProps / appendChild / completeRoot` 全部走 JSI，没有 JSON。
+```js
+const bizIds = new Set();
+const queue = [ENTRY];                              // 'app/index.js'
+while (queue.length) {
+  const id = queue.shift();
+  if (bizIds.has(id) || baseModules.has(id)) continue;   // ← 基础包的模块到此为止
+  const code = codeById.get(id);
+  if (code == null) throw new Error(`模块 ${id} 被引用了，但既不在基础包闭包里、也没打进业务图`);
+  bizIds.add(id);
+  for (const dep of requireIdsOf(code)) queue.push(dep);
+}
+```
 
-### 4.3 影子树：可变 Java 树 vs 不可变 C++ 树
+打包时跑两道自检，不通过就中断：
 
-官方 Paper 的影子树是 Java 对象，父子关系就地增删（`ReactShadowNodeImpl.kt`，`main`）：
+1. 业务包里不得出现任何一个基础包的 id（重复定义 = 白打包）；
+2. 业务包里每个 `require` 的目标，要么在业务包里，要么在基础包的模块集合里 —— 否则运行时必然"模块未注册"。
+   这种情况要么把它加进 `BASE_ENTRIES`，要么把它装成业务依赖。
+
+## 7. 运行时：两个包怎么接上
+
+基础包 = `polyfills + 模块表 + 18 × define + 把 AppRegistry 挂到全局`；
+业务包 = `守卫 + define(业务模块) + metroRequire("app/index.js")`。
+
+业务包开头那道守卫是故意的：
+
+```js
+if (typeof metroRequire !== 'function') {
+  throw new Error('业务包必须先加载公共依赖包（loader.android.bundle.js）');
+}
+```
+
+因为两个包是两次独立的 `evaluateJavaScript`，脚本作用域不共享，只能靠 `globalThis` 传递注册表
+（`globalThis.define` / `globalThis.metroRequire`）—— 谁先加载谁建表，顺序反了就直接抛错，而不是白屏。
+
+宿主按顺序执行（`ReactHost.kt`）：
 
 ```kotlin
-val yogaNode: YogaNode = YogaNodeFactory.create()
-
-fun addChildAt(child: ReactShadowNodeImpl, index: Int) {
-    children.add(index, child)
-    child.parent = this
-    yogaNode.addChildAt(child.yogaNode, index)      // 改结构 = 直接改这棵树
-}
-```
-
-官方 Fabric 的节点是 `const` 的，改任何东西都返回新节点（本项目 `react/renderer/core/ShadowNode.h`）：
-
-```cpp
-SharedShadowNode cloneWithProps(Props props) const { return clone(std::move(props), children_); }
-SharedShadowNode cloneWithChildren(ShadowNodeList children) const { return clone(props_, std::move(children)); }
-```
-
-不可变带来两个后果：**结构不用"两份账对下标"**，以及 **半成品树可以被丢弃**（并发渲染的地基）。
-
-**本项目**：不可变 ✅ 已实现（`clone/cloneWithProps/cloneWithChildren`）；但**提交方式仍不是官方的 childSet**——`appendChild` 直接把子节点拍进父节点并改名树，靠 `tag → 最新节点` 表在 `completeRoot` 时重接（见 4.5）。所以"可以丢半成品树"这个前提在本项目里**并不成立**。
-
-### 4.4 布局：Java 门面 + JNI vs C++ 直连
-
-官方 Paper 的布局入口在 Java（`UIImplementation.kt` / `ReactShadowNodeImpl.kt`）：
-
-```kotlin
-fun createView(tag: Int, className: String, rootTag: Int, props: ReactStylesDiffMap?) {
-    val viewManager = viewManagerRegistry.get(className)
-    val shadowNode = viewManager.createShadowNodeInstance()
-    shadowNode.reactTag = tag
-    shadowNode.rootTag = rootTag
-    shadowNode.viewClassName = className
-    shadowNode.updateProperties(props)          // 每个属性都会走一遍 Yoga 的 JNI 门面
-    shadowNodeRegistry.addNode(shadowNode)
-    operationsQueue.enqueueCreateView(className, tag, props)
-}
-
-// 批末统一算一遍
-private fun updateViewHierarchy() {
-    for (rootTag in shadowNodeRegistry.getRootTags()) {
-        val root = shadowNodeRegistry.getNode(rootTag) ?: continue
-        if (root.widthMeasureSpec <= 0f || root.heightMeasureSpec <= 0f) {
-            Log.w(TAG, "根节点 $rootTag 尺寸还没准备好，跳过布局")
-            continue
+fun start(moduleName: String, assetNames: List<String>) {
+    appKey = moduleName
+    jsHandler.post {
+        runtimeHandle = FabricJni.nativeCreateRuntime()
+        // ...
+        for (assetName in assetNames) {
+            val script = readAssetOrNull(assetName)
+            if (script == null) { Log.i(TAG, "跳过不存在的包 $assetName"); continue }
+            FabricJni.nativeEvaluate(runtimeHandle, script, assetName)   // 同一个 runtime，连续求值
         }
-        root.calculateLayout()                      // -> yogaNode.calculateLayout(w, h)
-        root.dispatchUpdates(0f, 0f, operationsQueue)   // frame -> UpdateLayoutOperation
+        // ...
     }
 }
 ```
 
-官方 Fabric 的布局在 C++ 里一次做完（本项目 `ShadowTree.cpp`）：
-
-```cpp
-YGNodeRef buildYogaNode(const ShadowNode& node, ...) {
-  YGNodeRef yogaNode = YGNodeNewWithConfig(config);
-  YGNodeSetContext(yogaNode, const_cast<ShadowNode*>(&node));   // measure 回调能拿回 props
-  ...
-}
-
-RectMap ShadowTree::calculateLayout(const SharedShadowNode& root, LayoutConstraints c) {
-  YGNodeRef rootYoga = buildYogaNode(*root, *registry_, config, density_, yogaNodes);
-  YGNodeCalculateLayout(rootYoga, c.width, c.height, YGDirectionLTR);
-  RectMap frames;
-  collectFrames(*root, rootYoga, 0, 0, frames);               // 相对坐标累加成绝对坐标
-  return frames;
-}
-```
-
-关键差别：Paper 每个 `setStyle` 都是一次 JNI 调用，节点多了就是成千上万次跨界；Fabric 把整棵树的属性设置和布局都在 C++ 内部完成，没有 JNI。
-
-测量要分两种情况，别混：
-
-- **布局期的文本测量，两边都是同步的**。Paper 是 Yoga 的 Java measure 回调（`ReactTextShadowNode` → `TextLayoutManager` → `StaticLayout`），Fabric 是 `YGNodeSetMeasureFunc` 回调进 JNI 到 `TextMeasurementHelper`。区别只是路径长短，不是同步/异步。
-- **JS 主动问尺寸**（官方 `ref.measure()`）才是真差别。Paper 必须发一次 native 调用、结果再回调回 JS，至少晚一帧；Fabric 的树在同一进程的 C++ 里，JS 具备**同步读取**的可能。注意官方公开的 `measure()` 仍保留回调形式，真正吃到同步红利的是走 JSI 直接读的库（Reanimated 的同步测量就是这条路）。
-
-顺带说清两个容易混的点：**触摸命中不在 JS 做**（`JSTouchDispatcher` → `TouchTargetHelper` 在原生侧算出 `targetTag` 再下发），所以 JS 不是为了找 target 才 measure；官方 JS 里那次 `measure` 来自 `Pressability`，量的是"按压区"（`hitSlop` / `pressRetentionOffset` 判滑出是否取消）。为什么不干脆在事件里带上尺寸、而要反过来问一次，见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 5.1–5.3。
-
-**本项目**：C++ 布局 ✅ 已实现；测量侧加了一条兜底（`ceil(intrinsicWidth) + 1`，让 `StaticLayout` 的整 px 断行和 `paint.measureText` 的浮点宽度对齐，避免最后一个词被挤到下一行）；但**没有**官方的 layout 缓存，`ReactTextView.onDraw` 仍会按 View 宽度重建一次 `StaticLayout`。JS 侧的同步 `measure` 没有暴露。
-
-### 4.5 视图挂载：操作队列 vs MountingTransaction
-
-官方 Paper 先攒一堆 `UIOperation`，再在批末逐条执行（`UIViewOperationQueue.kt`）：
+`MainActivity` 只是把两个文件名传进去：
 
 ```kotlin
-fun dispatchViewUpdates(batchId: Int) {
-    for (operation in operations) {
-        operation.execute()          // createView / updateProperties / manageChildren / updateLayout
-    }                                // （真实代码外面还有 isEmpty 早退和 try/catch）
-    operations.clear()
-}
+reactHost.start(
+    moduleName = "MiniRNApp",
+    assetNames = listOf("loader.android.bundle.js", "index.android.bundle.js"),
+)
 ```
 
-官方 Fabric 的下发单位是一次 commit，而且**是结构化 JNI 直调** Java 侧的 `MountingManager` 方法；本项目的对应物是：
+两次 `evaluateJavaScript` 在同一个 QuickJS runtime 里执行，天然共享 `globalThis`，所以"增量加载"不需要任何
+额外接口 —— 官方 RN 得专门暴露出 `executeSourceCode` / `loadScriptFromFile` 才行。
 
-```kotlin
-fun enqueueMountingTransaction(json: String) {
-    mainHandler.post { applyTransaction(json) }      // 一次提交 = 一串 mutation
-}
+## 8. 怎么用
+
+```bash
+npm run js:base     # 打基础包 loader.android.bundle.js（随 APK，一次就够）
+npm run js          # 打业务包 index.android.bundle.js（日常只跑这个）
+npm run preview     # 不用模拟器：按宿主顺序跑两个包，打印提交出来的视图树
+npm run apk         # 编译安装
+npm run build       # js:base → js → apk
 ```
 
-谁生成 mutation 也不同：Paper 是 **JS 侧 diff** 出 `manageChildren(父 tag, 删哪些下标, 加哪些 tag, 加在哪)`；Fabric 是 **C++ 的 `Differentiator`** 拿着新旧两棵完整树自己算（`create / insert / props / layout / delete`），JS 只负责说"根节点是这个"。
+| 命令 | 产物 | 说明 |
+|---|---|---|
+| `npm run js:base` | `loader.android.bundle.js`（195.1 KB / 18 模块） | 白名单入口算闭包，完全不看 app；`--minify` → 119.1 KB |
+| `npm run js` | `index.android.bundle.js`（3.6 KB / 1 模块） | 同一张白名单算出的基础包集合全部排除，只留跨包 `require`；`--minify` → 1.6 KB |
+| `npm run preview` | — | 假 `nativeFabricUIManager` 接住调用，输出 `createNode` / `appendChild` / `completeRoot` |
 
-**本项目**：`Differentiator` ✅ 已实现（五趟扫）；但下发**仍是 JSON**，而且 `MountingManager` 不看 `revision`——官方会丢弃过期的 revision，本项目照单全收。
-
-### 4.6 事件：官方两代都跨线程，本项目的捷径是偏差
-
-官方 Paper 的事件走桥，参数序列化两次、调 JS 还要拼源码 eval（`RCTEventEmitter.kt` / `V8Executor.kt`，`main`）：
-
-```kotlin
-// RCTEventEmitterImpl
-override fun receiveEvent(targetTag: Int, eventName: String, params: JSONObject) {
-    val args = JSONArray().put(targetTag).put(eventName).put(params)
-    catalystInstance.callFunction("RCTEventEmitter", "receiveEvent", args.toString())
-}
-
-// CatalystInstanceImpl：先排到 JS 线程
-fun callFunction(module: String, method: String, argsJson: String) {
-    jsHandler.post { executor?.callFunction(module, method, argsJson) }
-}
-
-// V8Executor：拼成一段 JS 源码再执行
-val script = "globalThis.__fbBatchedBridge.callFunctionReturnFlushedQueue(" +
-    JSONObject.quote(module) + "," + JSONObject.quote(method) + "," + JSONObject.quote(argsJson) + ")"
-runtime.executeVoidScript(script)
-```
-
-官方 Fabric 的路径**也跨线程**，只是换了副产品：
+`npm run preview` 的真实输出（与拆包前的单包完全一致）：
 
 ```
-ReactRootView.dispatchTouchEvent（主线程）
-  → JSTouchDispatcher → FabricEventDispatcher.dispatchEvent(...)（native 方法）
-  → C++ EventDispatcherImpl::dispatchEvent(event, eventPriority)
-      → EventQueue 入队（按优先级排队，Continuous 类可合并/丢弃）
-      → eventBeat->induce()                     投到 JS 线程（AndroidEventBeat）
-  → JS 线程：flush 队列 → 调 JS 里的监听函数
+--- 执行 loader.android.bundle.js ---
+[js] --- 执行 index.android.bundle.js ---
+[js] [mini-rn] registered app: MiniRNApp
+--- Native 调 AppRegistry.runApplication("MiniRNApp", {rootTag:1}) ---
+[js] [mini-rn] runApplication MiniRNApp rootTag=1
+[js] createNode(#2, "RCTText", {"color":"#FFFFFF","fontSize":24,"fontWeight":"700","text":"Hello MiniRN"})
+[js] createNode(#3, "RCTView", {"flex":1,"alignItems":"center","justifyContent":"center","backgroundColor":"#3B6BFF"})
+[js] appendChild(#3 ← #2)
+[js] completeRoot(surfaceId=1)，这次提交的树：
+[js]   #3 RCTView {"flex":1,...}
+[js]     #2 RCTText {"color":"#FFFFFF",...}
 ```
 
-它真正省掉的是：JSON 序列化、拼字符串 eval、以及"FIFO 没有优先级"这三件事；换来的是 typed event 对象、可合并的连续事件（滚动）、以及 discrete 事件可走同步 flush（阻塞 UI 线程等 JS 处理完，点输入框键盘不会晚一帧）。
+第一行没有 `[js]` 前缀、第二行有：因为基础包里的 polyfills 在第一步就把 `console.log` 接了管，
+之后所有日志都走 `__fbLog`（真机上它写 logcat）。
 
-**本项目**：`ReactSurfaceView.dispatchTouchEvent` → `nativeDispatchEvent` → `Scheduler::dispatchEvent` → `runtime_->call(...)`，**全程在主线程上直接调 QuickJS**：
+## 9. 踩过的坑
 
-```cpp
-// Scheduler.cpp
-auto global = runtime_->globalObject();
-auto dispatcher = runtime_->getProperty(global, "__fabricDispatchEvent");
-if (!dispatcher.isObject()) return;
+1. **作用域不共享**：两个包是两次 `evaluateJavaScript`，基础包里的 `function metroRequire(){}` 只在脚本作用域内。
+   不显式挂 `globalThis`，业务包就找不到它（在 Node 里用 `new Function` 复现最明显）。
+2. **`"type": "module"` 的包会被套上 Node 的互操作语义**：`packages/mini-rn` 是 `"type": "module"`，
+   esbuild 会生成 `__toESM(require(x), 1)`，那个 `1` 让 `default` 变成整个命名空间，于是
+   `StyleSheet.default.flatten is not a function`。`wrapModule()` 里统一去掉这个标记，回到 Metro 的语义。
+3. **别用 esbuild 自己的 resolver 递归**：`build.resolve(..., { pluginName })` 在 esbuild 0.21.5 里会无限递归卡死
+   （实测挂起）。改成自写 resolver：候选路径必须命中第一步扫出来的模块集，再用 `fs.realpathSync` 对齐符号链接
+   （`mini-rn` 是 `file:` 依赖）。
+4. **多入口必须给 `outdir`**：`EntryPoint` 只有一个时可以不写，多入口不给就报
+   "Must use outdir when there are multiple input files"（全程 `write: false`，所以只是借它算产物）。
+5. **polyfill 只能写在基础包里**：业务包里再注入一遍会把 `console` / 定时器覆盖掉。
+6. **别把"扫到的图"当成"会执行的模块"**：图回答"解析到了哪些文件"，产物回答"真的 `require` 谁"。
+   esbuild 在解析阶段就折叠了 `process.env.NODE_ENV`，死分支的 `require('./cjs/react.development.js')`
+   从来没进过图（反证：不传 `define` 时图里会多出 4 个 `*.development.js`，生产版反而消失）。
+   所以闭包以产物为准，走到图里没有的 id 直接报错。
 
-const std::string payload = "{\"x\":" + std::to_string(x) + ",\"y\":" + std::to_string(y) + "}";
-runtime_->call(dispatcher, {runtime_->createNumber(tag),
-                            runtime_->createString(eventName),
-                            runtime_->createString(payload)});
+## 10. 想继续看
+
+- `docs/ARCHITECTURE.md`：这个 MiniRN 的渲染链路 —— 一次 `setState` 怎么变成屏幕上的像素、
+  JS 怎么通过 JSI 直连 C++、Yoga 在哪算布局、文本为什么要跨一次 JNI，以及与官方 Fabric / Paper 的逐项对照。
+  （拆包只在本文讲，架构文档里不涉及。）
+
+代码只有三处：
+
 ```
-
-这是本项目**偏离官方最远的一处**：既没有 Paper 的桥队列，也没有 Fabric 的 `EventQueue` + `EventBeat`，而是"省掉线程切换"的捷径。代价是 QuickJS 的 `JSContext` 被主线程和 `mqt_js` 线程同时使用，而 QuickJS（以及官方 JSI runtime）都不是线程安全的。已记录在待修清单里。
-
-### 4.7 线程模型
-
-| | 官方 Paper | 官方 Fabric | 本项目 |
-| --- | --- | --- | --- |
-| JS 跑在哪 | `mqt_js` 线程 | JS 线程（`RuntimeExecutor`） | `mqt_js` 线程 |
-| 布局算在哪 | native modules 线程（Java 影子树） | JS 线程上的 C++ | `mqt_js` 线程上的 C++ |
-| 事件从哪进 JS | `jsHandler.post` 投递 | `EventBeat` 投递 | 主线程直接调（无线程切换） |
-| View 改在哪 | UI 线程（`UIOperation`） | UI 线程（结构化 JNI） | UI 线程（JSON post） |
-
-### 4.8 官方 Fabric 的收益，与本项目的取舍
-
-**官方 Fabric 的收益**（这些是架构层面的，不依赖具体实现细节）：
-
-- **一份树**：不再有「JS 侧 host 副本 / 原生影子树 / 真实 View」互相追平的老问题。
-- **JS 能同步拿到尺寸**：树在 C++ 里，`measure` 不必再走桥往返。
-- **主线程更轻**：props diff 从 JS 搬到 C++，mutation 更少（大列表局部更新尤其明显）。
-- **可中断**：不可变树 + revision 才让 lane / 时间切片成为可能。
-
-**本项目实际拿到了什么**：
-
-| 收益 | 本项目 |
-| --- | --- |
-| 一份树 | ✅（`ShadowNode` 是唯一真相，JS 只持指针） |
-| JS → C++ 无 JSON | ✅ |
-| 精确 mutation | ✅（但下发仍是 JSON） |
-| 无 JNI 往返的布局 | ✅ |
-| childSet / 可丢半成品树 | ❌ 靠 `tag → 最新节点` 表兜 |
-| 结构化 JNI 下发 | ❌ |
-| 事件优先级 / 同步 flush | ❌ |
-| 可中断渲染 | ❌ `LegacyRoot` |
-| JS 侧同步 measure | ❌ 未暴露 |
-
-**代价**（这部分与官方一致）：调试变难（C++ 断点、`-O2` 行号，本项目 Debug 已改 `-O0 -g3`）；原生组件要包成 `ComponentView` 才能上屏；体积变大（QuickJS + Yoga + 渲染层全静态进一个 `.so`）。
-
-一句话：**本项目证明了 Fabric 的主干能在几千行里跑通，并不等于它已经拿到了 Fabric 的性能与调度能力**。要拿好处，得先把 childSet、结构化 JNI、事件调度、并发模式这四块补上。
-
-Paper 版完整代码在 `main` 分支：`git checkout main` 可取回。
-
-## 5. 常见问题
-
-**为什么 JS 引擎换成 QuickJS？** Hermes 源码 clone 超时、官方 aar 缺 libjsi，而我们只需要"能跑 React"的 ES2020 引擎。引擎在架构上是可替换件：`jsi::Runtime` 就是那层抽象。
-
-**为什么还需要 Yoga？** 布局必须由 C++ 做（Fabric 的要点之一），Yoga 是官方实现，直接用它比自写 flex 更真实。
-
-**为什么 `libfabricjni.so` 有 13MB？** QuickJS + Yoga + 自写渲染层全静态编进一个 .so，Debug 关掉优化（`-O0 -g3`）后更大；非 Debug 用 `-O2` 再 strip 会小很多。
-
-**改 C++ 后编译 1 秒就失败？** CMake 的 GLOB 不跟踪新增文件，`rm -rf android/fabric/.cxx` 再编。
-
-更细的原理与踩坑记录见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+scripts/lib/module-pack.mjs     白名单、扫图、闭包、模块表、自检（两个脚本共用）
+scripts/build-base.mjs          打基础包：白名单入口 → 闭包 → 模块表
+scripts/bundle.mjs              打业务包：同一张白名单算出基础包集合并排除
+```

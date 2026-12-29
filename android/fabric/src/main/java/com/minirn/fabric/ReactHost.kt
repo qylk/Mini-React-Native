@@ -60,8 +60,14 @@ class ReactHost(private val context: Context) {
         }
     }
 
-    /** 对应 RN 的 ReactHost.start()：起引擎 → 装 C++ 渲染器 → 跑 bundle */
-    fun start(moduleName: String, assetName: String) {
+    /**
+     * 对应 RN 的 ReactHost.start()：起引擎 → 装 C++ 渲染器 → 跑 bundle
+     *
+     * 可以传多个包，按顺序执行（拆包时是 [公共依赖包, 业务包]）：
+     * 后一个包里的模块靠前一个包注册进同一张模块表，所以顺序不能反。
+     * 不存在的包会被跳过，于是单包（没拆包）时也能照常启动。
+     */
+    fun start(moduleName: String, assetNames: List<String>) {
         appKey = moduleName
         jsHandler.post {
             try {
@@ -69,9 +75,15 @@ class ReactHost(private val context: Context) {
                 FabricJni.nativeSetPixelRatio(runtimeHandle, PixelUtil.getDensity())
                 FabricJni.nativeSetMountingManager(runtimeHandle, mountingManager)
 
-                val script = readAsset(assetName)
-                Log.i(TAG, "开始执行 bundle，共 ${script.length} 字符")
-                FabricJni.nativeEvaluate(runtimeHandle, script, assetName)
+                for (assetName in assetNames) {
+                    val script = readAssetOrNull(assetName)
+                    if (script == null) {
+                        Log.i(TAG, "跳过不存在的包 $assetName")
+                        continue
+                    }
+                    Log.i(TAG, "开始执行 $assetName，共 ${script.length} 字符")
+                    FabricJni.nativeEvaluate(runtimeHandle, script, assetName)
+                }
 
                 if (pendingWidth > 0) {
                     startSurfaceLocked(appKey, pendingWidth, pendingHeight)
@@ -121,6 +133,10 @@ class ReactHost(private val context: Context) {
         jsThread.quitSafely()
     }
 
-    private fun readAsset(name: String): String =
-        context.assets.open(name).bufferedReader().use { it.readText() }
+    private fun readAssetOrNull(name: String): String? =
+        try {
+            context.assets.open(name).bufferedReader().use { it.readText() }
+        } catch (e: java.io.FileNotFoundException) {
+            null
+        }
 }

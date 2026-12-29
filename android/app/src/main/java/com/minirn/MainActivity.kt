@@ -30,7 +30,12 @@ class MainActivity : Activity() {
 
         reactHost.start(
             moduleName = "MiniRNApp",
-            assetName = "index.android.bundle.js"
+            // 先公共依赖包、再业务包，顺序不能反：业务包里的 require 要命中前一个包注册的模块。
+            // 前一个包不存在时会被跳过（ReactHost.start 里判断），所以单包形态也能启动。
+            assetNames = listOf(
+                "loader.android.bundle.js",
+                "index.android.bundle.js",
+            )
         )
     }
 

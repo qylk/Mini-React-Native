@@ -5,9 +5,10 @@
   "description": "从零实现的 React Native 简化框架：React Reconciler + Bridge + Yoga 影子树 + Android View",
   "scripts": {
     "js": "node scripts/bundle.mjs",
+    "js:base": "node scripts/build-base.mjs",
     "preview": "node scripts/preview-js.mjs",
     "apk": "cd android && ./gradlew :app:assembleDebug",
-    "build": "npm run js && npm run apk",
+    "build": "npm run js:base && npm run js && npm run apk",
     "start": "bash run.sh",
     "logs": "adb logcat -s MiniRN"
   },

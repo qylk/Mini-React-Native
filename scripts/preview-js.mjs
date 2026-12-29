@@ -11,10 +11,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const bundlePath = path.join(root, 'android/app/src/main/assets/index.android.bundle.js');
+const assetsDir = path.join(root, 'android/app/src/main/assets');
 
-if (!fs.existsSync(bundlePath)) {
-  console.error('还没有 bundle，先执行：node scripts/bundle.mjs');
+// 和宿主的加载顺序保持一致：先基础包（loader），再业务包（index）。
+// 基础包不存在时也能跑 —— 那是"未拆包"的旧产物形态。
+const assetNames = ['loader.android.bundle.js', 'index.android.bundle.js']
+  .filter((name) => fs.existsSync(path.join(assetsDir, name)));
+
+if (!assetNames.includes('index.android.bundle.js')) {
+  console.error('还没有业务包，先执行：npm run js');
   process.exit(1);
 }
 
@@ -71,8 +76,11 @@ globalThis.nativeFabricUIManager = {
   },
 };
 
-/* ---------------- 执行 bundle ---------------- */
-new Function(fs.readFileSync(bundlePath, 'utf8'))();
+/* ---------------- 按宿主顺序执行 bundle ---------------- */
+for (const name of assetNames) {
+  console.log(`--- 执行 ${name} ---`);
+  new Function(fs.readFileSync(path.join(assetsDir, name), 'utf8'))();
+}
 
 /* ---------------- 模拟 Native 调 AppRegistry.runApplication ---------------- */
 console.log('\n--- Native 调 AppRegistry.runApplication("MiniRNApp", {rootTag:1}) ---');

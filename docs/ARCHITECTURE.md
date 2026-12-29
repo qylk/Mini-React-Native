@@ -52,12 +52,12 @@ MainActivity.onCreate
  ├─ ReactSurfaceView(context)                    根视图（Surface），id = 1
  ├─ ReactHost(context).attach(surfaceView)       注册 surface / 命中测试 / 触摸回调
  ├─ setContentView(surfaceView)
- └─ reactHost.start("MiniRNApp", bundle)         post 到 mqt_js 线程：
+ └─ reactHost.start("MiniRNApp", assets)         post 到 mqt_js 线程：
       ├─ FabricJni.nativeCreateRuntime()                 → new jsi::Runtime（QuickJS）
       ├─ FabricJni.nativeSetPixelRatio(density)          → Yoga 的 pointScaleFactor
       ├─ FabricJni.nativeSetMountingManager(mountingManager)
       │     └─ C++ 建 Scheduler，并把 nativeFabricUIManager 挂到 JS global
-      ├─ FabricJni.nativeEvaluate(bundle)                → 跑 bundle（此时只注册组件）
+      ├─ FabricJni.nativeEvaluate(script)                → 跑 bundle（此时只注册组件）
       └─ 若尺寸已到：startSurfaceLocked(...)
             ├─ FabricJni.nativeStartSurface(1, w, h)     → 建容器 ShadowNode（tag 1）
             └─ FabricJni.nativeEvaluate("AppRegistry.runApplication('MiniRNApp',{rootTag:1})")
