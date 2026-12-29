@@ -1,0 +1,63 @@
+plugins {
+    id 'com.android.library'
+}
+
+/**
+ * :yoga —— 把官方 Yoga 单独做成一个 module
+ *
+ * 里面只有两部分，都是 Yoga 官方仓库的源码：
+ *   src/main/cpp/third_party/yoga/    C++ 核心 + java/jni/YGJNIVanilla.cpp（编成 libyoga.so）
+ *   src/main/cpp/third_party/yoga/java  Java 门面（com.facebook.yoga.*，Gradle 直接编译）
+ * 外加一个 SoLoader 替身：YogaNative 的静态块里有 SoLoader.loadLibrary("yoga")。
+ *
+ * :app 只要 implementation project(':yoga')，就能在 Kotlin 里写 YogaNode.create()。
+ */
+android {
+    namespace 'com.facebook.yoga'
+    compileSdk 34
+    ndkVersion '27.2.12479018'
+
+    defaultConfig {
+        minSdk 24
+
+        // 只编真机/模拟器用到的 ABI
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_shared'
+                cppFlags '-std=c++20'
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    sourceSets {
+        main {
+            // Yoga 自带的 Java 绑定直接当源码编译（它们放在 cpp/ 下，Gradle 默认收不到）
+            java.srcDirs += 'src/main/cpp/third_party/yoga/java'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        buildConfig false
+    }
+}
+
+dependencies {
+    // YogaNode 里只用到 @Nullable 注解
+    compileOnly 'com.google.code.findbugs:jsr305:3.0.2'
+}
